@@ -97,7 +97,9 @@ def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda
 
 def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, device="cuda", pfp_layers=3, workers=2,
               bucket=True, only_pfp=True, n_events=None, quantile=None, geometry=True):
-    """geometry: generate the track geometry in wall coordinates (xsum.ntuple.geometry)."""
+    """geometry: generate the track geometry in wall coordinates (xsum.ntuple.geometry). only_pfp: freeze everything but
+    the PFParticle flow (the default); False lets the encoder keep learning for the PFParticles too, with the event
+    losses still in the objective so the event stage holds its ground."""
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed); np.random.seed(seed); t0 = time.time()
     ck = torch.load(init_from, map_location=device, weights_only=False); c = dict(ck["config"], pfp_layers=pfp_layers)

@@ -22,6 +22,11 @@ range momentum of a contained muon fell to 60% of the truth at 1 GeV. So, on bot
           and decoded back exactly (end = start + f x wall distance x chord direction, and so on), so the NTuple a user
           gets has the usual columns, and an exiting track ends on the wall by construction.
 
+The distance to the wall is floored at WALL_FLOOR (30 cm) wherever it is a denominator. Without the floor, a track
+whose start point lands on the edge of the box pointing outwards sees a wall at ~0 cm, and "a fraction of the distance
+to the wall" collapses the track to nothing: the first full run in these coordinates made 2.3x too many ~1 cm tracks
+that way. Under 10% of real tracks start that close to a wall, and for them f simply becomes chord / 30 cm.
+
 The box is the active volume as the NTuple's space-charge-corrected end points see it; the ranges are fits of
 log(range / cm) in kinetic energy to the NTuples' own range-based columns (residuals below 1%), a pion taking the muon's
 scaled by mass.
@@ -41,6 +46,7 @@ _P_RANGE = np.array([-2.399e-02, -1.6045e-01, 1.36905, 5.76587])
 _MU, _MUB, _P, _PIP, _PIM = PDG_CLASS[13], PDG_CLASS[-13], PDG_CLASS[2212], PDG_CLASS[211], PDG_CLASS[-211]
 N_TOKEN_PHYSICS = 4
 TABLE_K = 256
+WALL_FLOOR = 30.0   # cm; see above
 
 _I = {f: NT_PFP_FIELDS.index(f) for f in NT_PFP_FIELDS}
 START = [_I[f"trk_start_d{a}"] for a in "xyz"]
@@ -109,8 +115,8 @@ class TrackGeometry:
     """Raw PFParticle rows (with the reconstructed vertex of each) <-> the same rows with the track geometry in the
     coordinates described above. Columns other than the six repurposed ones pass through untouched."""
 
-    def __init__(self):
-        self.tab_mu = None; self.tab_p = None
+    def __init__(self, floor=WALL_FLOOR):
+        self.tab_mu = None; self.tab_p = None; self.floor = float(floor)
 
     def fit(self, P, vtx):
         P = np.asarray(P, np.float64); lx = np.log(P[:, LEN])
@@ -125,7 +131,7 @@ class TrackGeometry:
         e1, e2 = _frame(d); ud = np.maximum((u * d).sum(1), 0.05)   # a chord pointing backwards is folded in
         lx = np.log(P[:, LEN])
         with np.errstate(invalid="ignore", divide="ignore"):
-            P[:, END[0]] = C / np.maximum(wall_distance(s, u), 1.0)
+            P[:, END[0]] = C / np.maximum(wall_distance(s, u), self.floor)
             P[:, END[1]] = (u * e1).sum(1) / ud
             P[:, END[2]] = (u * e2).sum(1) / ud
             P[:, LEN] = np.maximum(np.log(P[:, LEN] / np.maximum(C, 1e-6)), 0.0)
@@ -137,7 +143,7 @@ class TrackGeometry:
         P = np.array(P, np.float64); s = np.asarray(vtx, np.float64) + P[:, START]
         d = _unit(P[:, DIR]); e1, e2 = _frame(d)
         u = _unit(d + P[:, END[1], None] * e1 + P[:, END[2], None] * e2)
-        C = P[:, END[0]] * np.maximum(wall_distance(s, u), 1.0)
+        C = P[:, END[0]] * np.maximum(wall_distance(s, u), self.floor)
         L = C * np.exp(P[:, LEN]); lx = np.log(L)
         P[:, END] = s + C[:, None] * u
         P[:, LEN] = L
@@ -147,9 +153,10 @@ class TrackGeometry:
         return P
 
     def state(self):
-        return {"tab_mu": self.tab_mu, "tab_p": self.tab_p}
+        return {"tab_mu": self.tab_mu, "tab_p": self.tab_p, "floor": self.floor}
 
     @classmethod
     def from_state(cls, s):
-        g = cls(); g.tab_mu = [list(map(float, a)) for a in s["tab_mu"]]; g.tab_p = [list(map(float, a)) for a in s["tab_p"]]
+        g = cls(s.get("floor", 1.0))   # 1 cm: models trained before the floor existed
+        g.tab_mu = [list(map(float, a)) for a in s["tab_mu"]]; g.tab_p = [list(map(float, a)) for a in s["tab_p"]]
         return g
