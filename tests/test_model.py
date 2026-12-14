@@ -19,11 +19,18 @@ def test_transform_round_trip(slim_stem):
     from xsum.data.dataset import EventDataset
     from xsum.data.transform import EventTransform
     ds = EventDataset(slim_stem); y = ds.event[ds.has_slice]
-    tf = EventTransform().fit(y); x, m = tf.forward(y)
+    # with the original settings (logit clip 1e-6, nominal flash window) every value away from the +-clip comes back
+    tf = EventTransform(logit_eps=1e-6, flash_window="fixed").fit(y); x, m = tf.forward(y)
     assert np.isfinite(x).all() and (x[m == 0] == 0).all()
     yb = tf.inverse(x, m)
     fin = np.isfinite(y) & (np.abs(x) < tf.clip - 1e-3)
     assert np.allclose(yb[fin], y[fin], rtol=1e-4, atol=1e-3)
+    assert np.isnan(yb[m == 0]).all()
+    # the defaults pull the edges in on purpose (a score of exactly 0, a flash time outside the fitted window), so a
+    # value there comes back at the edge, not as it went in; what must hold is that the edge is a fixed point
+    tf = EventTransform().fit(y); x, m = tf.forward(y); yb = tf.inverse(x, m)
+    x2, m2 = tf.forward(np.where(m > 0, yb, np.nan))
+    assert np.array_equal(m, m2) and np.allclose(x2, x, atol=1e-4)
     assert np.isnan(yb[m == 0]).all()
 
 
