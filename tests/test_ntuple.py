@@ -167,3 +167,16 @@ def test_wall_coordinates(both):
     tp = token_physics(ds.cls, ds.feat, ds.ctx, ds.mask)
     assert tp.shape == ds.mask.shape + (4,) and np.array_equal(tp, ds.tok_physics) and (tp[~ds.mask] == 0).all()
     assert (tp[..., 2] <= np.maximum(tp[..., 0], tp[..., 1]) + 1e-6).all()
+
+
+def test_pfp_summary_closure(both):
+    # the summaries are finite, one row per event; a sample against itself (a resampled copy) closes at ~0.5
+    from xsum.ntuple.closure import SUMMARY_NAMES, pfp_summary, summary_closure, truth_summary
+    ds, _ = both
+    ev = np.where(ds.has_slice & ds.matched)[0]
+    S = pfp_summary(ds.pfp[ev], ds.pfp_mask[ev])
+    assert S.shape == (len(ev), len(SUMMARY_NAMES)) and np.isfinite(S).all()
+    X = truth_summary(ds, ev)
+    perm = np.random.default_rng(1).permutation(len(ev))
+    M = summary_closure(S, S[perm], X, np.zeros((len(ev), 3)), np.zeros((len(ev), 3)))
+    assert abs(M["truth_plus_vertex"] - 0.5) < 0.1 and M["summary_only"] < 0.65

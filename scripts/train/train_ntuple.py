@@ -53,7 +53,9 @@ ev_dir = out / ("eval" + ("_int" + "_".join(map(str, a.eval_interaction)) if a.e
 M = evaluate(pf, a.stems, ev_dir, a.device, a.steps, a.seed, a.eval_split, a.bs, a.n_events, pool=not a.no_pool,
              interaction=a.eval_interaction)
 print(json.dumps({"rates": M["rates"], "auc_slice": M["flags"]["slice"]["auc"], "classifier_auc_event": M["classifier_auc_event"],
-                  "classifier_auc_pfp": M.get("classifier_auc_pfp")}, indent=1, default=float))
+                  "classifier_auc_pfp": M.get("classifier_auc_pfp"),
+                  "pfp_summary_closure": {k: v for k, v in M.get("closure_pfp_summary", {}).items() if k != "by_summary"}},
+                 indent=1, default=float))
 for r_f, r_s in zip(M["cutflow"]["full_sim"], M["cutflow"]["surrogate"]):
     print(f"  {r_f['cut']:20s} efficiency {r_f['efficiency']:.3f} vs {r_s['efficiency']:.3f}   purity {r_f['purity']:.3f} vs {r_s['purity']:.3f}")
 for key in ("auc_by_variable_event", "auc_by_variable_pfp"):

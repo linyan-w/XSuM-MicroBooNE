@@ -19,6 +19,7 @@ from ..eval.metrics import binary_metrics, multiclass_metrics, sample_vs_real_1d
 from ..models.surrogate import Surrogate, N_PFP_CLASSES
 from ..train.event_stage import to_dev
 from ..train.pfp_stage import make_loaders
+from .closure import closure_from_generated
 from .cutflow import CUTS, efficiency_purity, numu_cc_signal
 from .dataset import NTupleDataset, NT_EVENT_FIELDS, NT_PFP_FIELDS
 from .generate import analysis_vars, generate, real_events, truth_vars
@@ -231,6 +232,7 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
         xpr = ptf.forward(pr, np.random.default_rng(seed), vr); xpf = ptf.forward(pf, np.random.default_rng(seed + 1), vf)
         M["classifier_auc_pfp"] = _auc(xpr[:, ptf.cont_cols], xpf[:, ptf.cont_cols], seed)
         M["auc_by_variable_pfp"] = _auc_by_column(pr, pf, NT_PFP_FIELDS, seed)
+        M["closure_pfp_summary"] = closure_from_generated(ds, idx, R, G, seed)   # like XSuM-MINERvA's closure_prongs
         M["pfp_atoms"] = {NT_PFP_FIELDS[j]: [a for a, _ in v] for j, v in ptf.atoms.items()}
         M["cutflow"] = {"full_sim": efficiency_purity(Ar["passed"], sig), "surrogate": efficiency_purity(Af["passed"], sig)}
         np.savez_compressed(out / "samples.npz", signal=sig, interaction=ds.interaction[idx], event_id=ds.event_id[idx],
