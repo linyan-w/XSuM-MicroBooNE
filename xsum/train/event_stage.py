@@ -39,13 +39,13 @@ def to_dev(b, dev):
 
 def train(stems, out_dir, epochs=20, bs=512, lr=3e-4, seed=0, device="cuda", d_model=128, n_layers=4,
           flow_hidden=512, flow_layers=4, active_only=False, log_every=100, init_seed=None, bucket=True, workers=2,
-          logit_eps=1e-6):
+          logit_eps=1e-3, flash_window="fixed"):
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     init_seed = seed if init_seed is None else init_seed; torch.manual_seed(init_seed); np.random.seed(init_seed)
     t0 = time.time()
     ds = EventDataset(stems, active_only=active_only)
     ok_tr = (ds.split == 0) & ds.has_slice
-    tf = EventTransform(logit_eps=logit_eps).fit(np.where(design_mask(ds.matched[ok_tr], ds.flash_found[ok_tr]) > 0, ds.event[ok_tr], np.nan))
+    tf = EventTransform(logit_eps=logit_eps, flash_window=flash_window).fit(np.where(design_mask(ds.matched[ok_tr], ds.flash_found[ok_tr]) > 0, ds.event[ok_tr], np.nan))
     idx, tds, ld = make_loaders(ds, tf, bs, init_seed, workers, bucket)
     print(ds.summary(), flush=True)
     print(f"data: {len(ds)} events ({len(idx['train'])} train / {len(idx['val'])} val / {len(idx['test'])} test), {time.time()-t0:.0f} s", flush=True)

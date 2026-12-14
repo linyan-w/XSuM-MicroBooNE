@@ -28,7 +28,9 @@ VTX_COLS = [0, 1, 2]
 FLASH_COLS = [5, 6, 7, 8]
 ASINH_COLS = [0, 1, 2]
 EPS = 1e-6            # floor for the log columns
-LOGIT_EPS = 1e-6      # how close to 0 or 1 the logit columns may get; the edge values land at +-log((1 - eps) / eps)
+LOGIT_EPS = 1e-3      # how close to 0 or 1 the logit columns may get; the edge values land at +-log((1 - eps) / eps).
+                      # 1e-3 won the scan (scripts/nersc/scan_logit_eps.sh); 1e-6 left the nu score's zeros as a spike
+FLASH_Q = 1e-3        # flash_window='fit': the window runs from this quantile of the training flash times to 1 - it
 
 
 def design_mask(matched, flash_found) -> np.ndarray:
@@ -51,9 +53,14 @@ def _sigmoid(u):
 
 
 class EventTransform:
-    def __init__(self, clip: float = 8.0, logit_eps: float = LOGIT_EPS):
+    def __init__(self, clip: float = 8.0, logit_eps: float = LOGIT_EPS, flash_window: str = "fixed"):
         self.clip = clip
         self.logit_eps = logit_eps   # the nu score and the flash time; too small and edge values become lone spikes
+        # "fixed": the logit maps the nominal 3-5 us window. "fit": it maps the range the flashes actually occupy, so the
+        # sharp start of the beam spill (~3.6 us, well inside the nominal window) sits at the logit's edge, where a box
+        # turns into a smooth bump, instead of in the middle of the range, where the flow has to draw a cliff
+        self.flash_window = flash_window
+        self.window = tuple(BEAM_WINDOW_US)
         self.s0 = np.ones(len(ASINH_COLS))
         self.loc = np.zeros(len(MODEL_NAMES))
         self.scale = np.ones(len(MODEL_NAMES))
@@ -67,19 +74,18 @@ class EventTransform:
         u[:, 4] = np.log(np.clip(y[:, 4], EPS, None))
         u[:, 5] = np.log(np.clip(y[:, 5], EPS, None))
         u[:, 6:8] = y[:, 6:8]
-        lo, hi = BEAM_WINDOW_US
+        lo, hi = self.window
         u[:, 8] = _logit((y[:, 8] - lo) / (hi - lo), self.logit_eps)
         return np.where(np.isfinite(y), u, np.nan)
 
-    @staticmethod
-    def _raw(u):
+    def _raw(self, u):
         y = np.empty_like(u)
         y[:, 0:3] = u[:, 0:3]
         y[:, 3] = _sigmoid(u[:, 3])
         y[:, 4] = np.exp(u[:, 4])
         y[:, 5] = np.exp(u[:, 5])
         y[:, 6:8] = u[:, 6:8]
-        lo, hi = BEAM_WINDOW_US
+        lo, hi = self.window
         y[:, 8] = lo + (hi - lo) * _sigmoid(u[:, 8])
         return y
 
@@ -104,6 +110,11 @@ class EventTransform:
     # public API --------------------------------------------------------------------------------------------------
     def fit(self, y):
         """y [n, 9] raw, NaN where a column is not a target."""
+        if self.flash_window == "fit":
+            t = np.asarray(y, np.float64)[:, 8]; t = t[np.isfinite(t)]
+            if len(t):
+                lo, hi = np.quantile(t, [FLASH_Q, 1 - FLASH_Q]); pad = 0.002 * (hi - lo)
+                self.window = (float(lo - pad), float(hi + pad))
         u = self._unscaled(y)
         self.s0 = np.array([max(self._robust(u[:, c])[1], 1e-3) for c in ASINH_COLS])
         w = self._compress(u)
@@ -129,10 +140,13 @@ class EventTransform:
         return y
 
     def state(self):
-        return {"clip": self.clip, "logit_eps": self.logit_eps, "s0": self.s0.tolist(), "loc": self.loc.tolist(), "scale": self.scale.tolist()}
+        return {"clip": self.clip, "logit_eps": self.logit_eps, "flash_window": self.flash_window,
+                "window": list(self.window), "s0": self.s0.tolist(), "loc": self.loc.tolist(), "scale": self.scale.tolist()}
 
     @classmethod
     def from_state(cls, s):
-        t = cls(float(s["clip"]), float(s.get("logit_eps", 1e-6)))   # checkpoints from before the option: 1e-6
+        # checkpoints from before these options: clip 1e-6, the nominal window
+        t = cls(float(s["clip"]), float(s.get("logit_eps", 1e-6)), s.get("flash_window", "fixed"))
+        t.window = tuple(s.get("window", BEAM_WINDOW_US))
         t.s0, t.loc, t.scale = (np.asarray(s[k], np.float64) for k in ("s0", "loc", "scale"))
         return t
