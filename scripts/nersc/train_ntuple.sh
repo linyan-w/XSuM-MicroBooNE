@@ -2,10 +2,13 @@
 # NERSC Perlmutter, NTuple path: both stages and the nu_mu CC cut-flow (scripts/train/train_ntuple.py).
 # Submit from the repository root, with XSUM_ENV pointing at your conda env (sbatch passes it through):
 #   export XSUM_ENV=/pscratch/sd/<initial>/<user>/xsum-env
-#   sbatch -A <project>_g scripts/nersc/train_ntuple.sh
-#   STEMS="data/ntuple/run1" OUT=reports/nt sbatch -A <project>_g scripts/nersc/train_ntuple.sh   # the defaults, spelled out
-#   N_EVENTS=200000 OUT=reports/nt_200k sbatch -A <project>_g scripts/nersc/train_ntuple.sh       # a subset (statistics curve)
-# Finished stages are skipped, so if the wall clock runs out, resubmit the same line and it carries on from there.
+#   sbatch -A <project>_g scripts/nersc/train_ntuple.sh                                      # reports/nt, all events
+#   N_EVENTS=200000 OUT=reports/nt_200k sbatch -A <project>_g scripts/nersc/train_ntuple.sh   # a subset (statistics curve)
+#   SEED=1 OUT=reports/nt_s1 sbatch -A <project>_g scripts/nersc/train_ntuple.sh             # an ensemble member
+#   HOLDOUT=10 OUT=reports/nt_hold_mec sbatch -A <project>_g scripts/nersc/train_ntuple.sh   # trained without MEC
+#   EVAL_INT=10 OUT=reports/nt sbatch -A <project>_g scripts/nersc/train_ntuple.sh           # evaluate on MEC events only
+# Finished stages are skipped, so if the wall clock runs out, resubmit the same line and it carries on from there;
+# with both models present the job only evaluates.
 #SBATCH -C gpu
 #SBATCH -q shared
 #SBATCH -N 1
@@ -18,7 +21,10 @@ set -euo pipefail
 module load conda
 conda activate "${XSUM_ENV:?set XSUM_ENV to your conda env before sbatch}"
 STEMS=${STEMS:-data/ntuple/run1}; OUT=${OUT:-reports/nt}
-EXTRA=""; [ -n "${N_EVENTS:-}" ] && EXTRA="--n-events $N_EVENTS"
+EXTRA="--seed ${SEED:-0}"
+[ -n "${N_EVENTS:-}" ] && EXTRA="$EXTRA --n-events $N_EVENTS"
+[ -n "${HOLDOUT:-}" ] && EXTRA="$EXTRA --holdout-interaction $HOLDOUT"
+[ -n "${EVAL_INT:-}" ] && EXTRA="$EXTRA --eval-interaction $EVAL_INT"
 python -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
 python -u scripts/train/train_ntuple.py "$OUT" --stems $STEMS --device cuda $EXTRA
 echo "done: $OUT"

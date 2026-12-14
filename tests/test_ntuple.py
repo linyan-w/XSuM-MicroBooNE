@@ -125,3 +125,24 @@ def test_atoms_come_back_exactly(both):
         for a, t in atoms:
             at = np.isfinite(P[:, j]) & (np.abs(P[:, j] - a) <= t)
             assert np.all(Q[at, j] == a), NT_PFP_FIELDS[j]
+
+
+def test_pelee_records_round_trip(both):
+    # feed the real events through the PeLEE writer as if the surrogate had produced them: the schema must be the
+    # NTuple's, and every modelled branch must come back as the NTuple has it
+    from xsum.ntuple.pelee import surrogate_records
+    ds, raw = both
+    G = {"slice": ds.has_slice, "matched": ds.matched, "nue": ds.is_nue_slice, "event": ds.event, "vtx": ds.reco_vtx,
+         "P": ds.pfp, "pmask": ds.pfp_mask, "pick": np.full(len(ds), -1)}
+    out = surrogate_records(G, raw, raw)
+    assert out.fields == raw.fields
+    assert all(str(ak.type(out[f]).content) == str(ak.type(raw[f]).content) for f in raw.fields)
+    s = ds.has_slice & (ak.to_numpy(raw.n_pfps) <= N_PFP_MAX)
+    for f in ("topological_score", "CosmicIP", "contained_fraction", "reco_nu_vtx_sce_x", "nslice", "n_pfps", "slpdg"):
+        assert np.allclose(ak.to_numpy(out[f])[s], ak.to_numpy(raw[f])[s], rtol=1e-5, atol=1e-3), f
+    for f in ("trk_len_v", "trk_sce_start_z_v", "pfp_vtx_x_v", "shr_energy_y_v", "pfpdg"):
+        a, b = out[f][s], raw[f][s]
+        # the reader orders PFParticles primaries-first by hits, the NTuple in Pandora's order: compare as sorted sets
+        a = np.sort(ak.to_numpy(ak.flatten(ak.sort(a))).astype(float)); b = np.sort(ak.to_numpy(ak.flatten(ak.sort(b))).astype(float))
+        ok = (np.abs(a) < 1e30) & (np.abs(b) < 1e30) & (b != -1)
+        assert np.allclose(a[ok], b[ok], rtol=1e-4, atol=1e-3), f

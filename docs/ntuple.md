@@ -58,6 +58,40 @@ sides of every classifier pass through the same transform.
 
 A statistics curve: `N_EVENTS=200000 OUT=reports/nt_200k sbatch -A <project>_g scripts/nersc/train_ntuple.sh`.
 
+## Validation beyond one training
+
+Every evaluation also writes `samples.npz`: per test event, the cut-flow flags and the selected muon (length, angle,
+momentum by range or MCS, containment) and multiplicities, for full simulation and the surrogate, plus the truth (the
+muon, the number of visible charged particles). Three scripts build on it:
+
+```bash
+# response to the truth: muon momentum and angle, efficiency against the true muon, PFParticle multiplicity
+python scripts/evaluate/ntuple_figures.py reports/nt/eval
+
+# the ensemble: independent trainings (SEED=1,2,3 in train_ntuple.sh) on the same test events; band, pulls, chi2
+python scripts/evaluate/ntuple_ensemble.py --members reports/nt reports/nt_s1 reports/nt_s2 reports/nt_s3 --out reports/ensemble
+
+# generalisation: a model trained without MEC (HOLDOUT=10), both models evaluated on MEC test events (EVAL_INT=10)
+python scripts/evaluate/ntuple_holdout.py --full reports/nt --holdout reports/nt_hold_mec --sub eval_int10 --out reports/holdout_mec
+```
+
+## Surrogate events in the PeLEE format
+
+`scripts/infer/surrogate_to_pelee.py` runs the surrogate on NTuple events and writes them with every branch of the
+NTuple, in its names and types (which branches are generated, copied from the input event, or left at the missing-value
+marker: `xsum/ntuple/pelee.py`). With `--real` it also writes the same events as full simulation, the twin to compare
+against. xsec_analyzer binds `std::vector` branches, which uproot can't write, so a ROOT macro finishes the job:
+
+```bash
+python scripts/infer/surrogate_to_pelee.py reports/nt/pfp/model.pt twin/run1_test --stems data/ntuple/run1 --split test --real
+root -l -b -q 'scripts/infer/pelee_vectors.C("twin/run1_test.surrogate.counted.root", "twin/run1_test.surrogate.root")'
+root -l -b -q 'scripts/infer/pelee_vectors.C("twin/run1_test.real.counted.root", "twin/run1_test.real.root")'
+bin/ProcessNTuples twin/run1_test.surrogate.root MC CC1muNp0pi out_surrogate.root      # in xsec_analyzer, unchanged
+```
+
+Checked on 2,000 events: the real twin comes back branch for branch identical to the NTuple, xsec_analyzer's
+ProcessNTuples runs on both files, and its nu_mu CC stage selects exactly the events this repository's cut-flow does.
+
 ## Known quirks of the trimmed Run 1 overlay NTuples
 
 Worth knowing before they cost anyone an afternoon:
