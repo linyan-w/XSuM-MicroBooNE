@@ -1,4 +1,5 @@
-# data and outputs never go in the repository (one open-sample file is 11 GB)
+# data and outputs never go in the repository (one open-sample file is 11 GB). /data/ is anchored to the root:
+# unanchored, it also swallowed the xsum/data package and tests/data
 *.h5
 *.hdf5
 *.part
@@ -7,7 +8,7 @@
 *.npz
 *.pkl
 *.log
-data/
+/data/
 reports/
 runs/
 outputs/
