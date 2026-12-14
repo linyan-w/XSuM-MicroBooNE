@@ -20,9 +20,9 @@ from ..models.surrogate import Surrogate, N_PFP_CLASSES
 from .event_stage import to_dev
 
 
-def make_loaders(ds, tf, ptf, bs, seed, workers=2, bucket=True):
+def make_loaders(ds, tf, ptf, bs, seed, workers=2, bucket=True, tok_physics=False):
     idx = {k: np.where(ds.split == v)[0] for k, v in (("train", 0), ("val", 1), ("test", 2))}
-    tds = {k: TorchEvents(ds, v, tf, ptf, seed) for k, v in idx.items()}
+    tds = {k: TorchEvents(ds, v, tf, ptf, seed, tok_physics) for k, v in idx.items()}
     ld = {k: DataLoader(tds[k], batch_size=bs, shuffle=False, collate_fn=collate, num_workers=workers) for k in tds if k != "train"}
     if bucket:
         ld["train"] = DataLoader(tds["train"], batch_sampler=BucketBatchSampler(ds.mask[idx["train"]].sum(1), bs, seed), collate_fn=collate, num_workers=workers)

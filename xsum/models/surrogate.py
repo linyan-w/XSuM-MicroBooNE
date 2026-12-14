@@ -21,17 +21,17 @@ EVENT_DIM = 9
 
 class Surrogate(nn.Module):
     def __init__(self, d_model=128, n_heads=4, n_layers=4, flow_hidden=512, flow_layers=4, n_classes=15, pfp=False, pfp_layers=3,
-                 event_dim=EVENT_DIM, pfp_dim=PFP_DIM, vtx_cols=None, flash_cols=None, wrong_vtx_cols=None):
+                 event_dim=EVENT_DIM, pfp_dim=PFP_DIM, vtx_cols=None, flash_cols=None, wrong_vtx_cols=None, n_tok_extra=0):
         """event_dim, pfp_dim and the column groups default to the open-sample (HDF5) layout, so existing code runs as
         before; the NTuple layout passes its own (xsum.ntuple), with wrong_vtx_cols the columns that exist only for a
-        slice that is not matched."""
+        slice that is not matched. n_tok_extra: features per input particle beyond (T, direction)."""
         super().__init__()
         self.pfp = pfp
         self.event_dim, self.pfp_dim = event_dim, pfp_dim
         self.vtx_cols = list(VTX_COLS if vtx_cols is None else vtx_cols)
         self.flash_cols = list(FLASH_COLS if flash_cols is None else flash_cols)
         self.wrong_vtx_cols = list(wrong_vtx_cols or [])
-        self.enc = SetEncoder(d_model, n_heads, n_layers, n_classes=n_classes)
+        self.enc = SetEncoder(d_model, n_heads, n_layers, n_classes=n_classes, n_extra=n_tok_extra)
         self.flags = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, N_FLAGS))
         self.flag_emb = nn.Linear(N_COND_FLAGS, 32)
         self.card = nn.Sequential(nn.Linear(d_model + 32, d_model), nn.SiLU(), nn.Linear(d_model, N_PFP_CLASSES))

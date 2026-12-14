@@ -146,3 +146,24 @@ def test_pelee_records_round_trip(both):
         a = np.sort(ak.to_numpy(ak.flatten(ak.sort(a))).astype(float)); b = np.sort(ak.to_numpy(ak.flatten(ak.sort(b))).astype(float))
         ok = (np.abs(a) < 1e30) & (np.abs(b) < 1e30) & (b != -1)
         assert np.allclose(a[ok], b[ok], rtol=1e-4, atol=1e-3), f
+
+
+def test_wall_coordinates(both):
+    # the track geometry goes into wall coordinates and comes back as it was; an exiting track has f near 1; the input
+    # particles carry a range and a distance to the wall that agree with where they start
+    from xsum.ntuple.geometry import END, token_physics
+    from xsum.ntuple.train import pfp_vertex
+    from xsum.ntuple.transform import NtPfpTransform
+    ds, _ = both
+    P, V = ds.pfp[ds.pfp_mask].astype(np.float64), pfp_vertex(ds)
+    ptf = NtPfpTransform(geometry=True).fit(P, 0, V)
+    E = ptf.geometry.encode(P, V)
+    assert np.nanmean(np.abs(E[:, END[0]] - 1) < 0.01) > 0.05   # the wall, piled up at one number
+    G = ptf.geometry.decode(E, V)
+    assert np.array_equal(np.isfinite(P), np.isfinite(G)) and np.allclose(P[np.isfinite(P)], G[np.isfinite(G)], rtol=1e-5, atol=1e-4)
+    t = NtPfpTransform.from_state(ptf.state())
+    Q = t.inverse(t.forward(P, np.random.default_rng(0), V), V)
+    assert np.array_equal(np.isfinite(P), np.isfinite(Q))
+    tp = token_physics(ds.cls, ds.feat, ds.ctx, ds.mask)
+    assert tp.shape == ds.mask.shape + (4,) and np.array_equal(tp, ds.tok_physics) and (tp[~ds.mask] == 0).all()
+    assert (tp[..., 2] <= np.maximum(tp[..., 0], tp[..., 1]) + 1e-6).all()

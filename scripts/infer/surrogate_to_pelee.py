@@ -44,7 +44,7 @@ def main():
     if len(raw) != len(ds):
         raise SystemExit(f"the Parquet ({len(raw)}) and the dataset ({len(ds)}) disagree on the number of events")
     print(f"{len(idx):,} {a.split} events; sampling the surrogate", flush=True)
-    G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, a.bs, a.seed), a.steps, a.device, a.seed, not a.no_pool)
+    G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, a.bs, a.seed, c.get("tok_physics", False)), a.steps, a.device, a.seed, not a.no_pool)
     ref = raw[idx]; pick = np.where(G["pick"] >= 0, G["pick"], 0)
     sur = surrogate_records(G, ref, raw[pick])
     sub = ak.concatenate([ak.from_parquet(s + ".subrun.parquet") for s in a.stems])

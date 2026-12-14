@@ -26,8 +26,10 @@ from .transform import design_mask
 
 
 class TorchEvents(Dataset):
-    def __init__(self, ds, idx, tf, ptf=None, seed: int = 0):
+    def __init__(self, ds, idx, tf, ptf=None, seed: int = 0, tok_physics: bool = False):
+        """tok_physics: append ds.tok_physics to each particle's features (the NTuple layout's ranges and walls)."""
         self.ds, self.idx = ds, np.asarray(idx)
+        self.tok_physics = tok_physics
         idx = self.idx
         has = ds.has_slice[idx]
         self.flags = np.stack([has, ds.matched[idx], ds.is_nue_slice[idx], ds.flash_found[idx]], 1).astype(np.float32)
@@ -44,14 +46,19 @@ class TorchEvents(Dataset):
             self.pmask = pm
             self.pfp = np.zeros((len(idx), N_PFP_MAX, getattr(ptf, "dim", PFP_DIM)), np.float32)
             if pm.any():
-                self.pfp[pm] = ptf.forward(ds.pfp[idx][pm], rng)
+                if getattr(ptf, "geometry", None) is not None:   # wall coordinates need each row's reconstructed vertex
+                    vtx = np.broadcast_to(ds.reco_vtx[idx][:, None, :], pm.shape + (3,))[pm]
+                    self.pfp[pm] = ptf.forward(ds.pfp[idx][pm], rng, vtx)
+                else:
+                    self.pfp[pm] = ptf.forward(ds.pfp[idx][pm], rng)
 
     def __len__(self):
         return len(self.idx)
 
     def __getitem__(self, i):
         e = self.idx[i]; ds = self.ds
-        item = {"cls": ds.cls[e], "feat": ds.feat[e], "mask": ds.mask[e], "ctx": ds.ctx[e],
+        feat = np.concatenate([ds.feat[e], ds.tok_physics[e]], -1) if self.tok_physics else ds.feat[e]
+        item = {"cls": ds.cls[e], "feat": feat, "mask": ds.mask[e], "ctx": ds.ctx[e],
                 "flags": self.flags[i], "npfp": self.npfp[i], "x": self.x[i], "dmask": self.dmask[i]}
         if self.ptf is not None:
             item["pfp"] = self.pfp[i]; item["pmask"] = self.pmask[i]

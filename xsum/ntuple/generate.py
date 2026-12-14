@@ -75,7 +75,7 @@ def generate(model, tf, ptf, ds, idx, ld, n_steps=64, device="cuda", seed=0, poo
         P = np.full((n, W, len(F)), np.nan); pm = np.zeros((n, W), bool)
         pm[:, :w] = S["pmask"] & sl[:, None]
         if pm.any():
-            P[pm] = ptf.inverse(S["pfp"][pm[:, :w]])
+            P[pm] = ptf.inverse(S["pfp"][pm[:, :w]], np.broadcast_to(vtx[:, None, :], pm.shape + (3,))[pm])
         if pw.any():
             k = ds.pfp.shape[1]; P[pw] = np.nan; pm[pw] = False
             P[pw, :k] = ds.pfp[pick[pw]]; pm[pw, :k] = ds.pfp_mask[pick[pw]]

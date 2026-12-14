@@ -138,6 +138,8 @@ class NTupleDataset:
         pn = np.sqrt(_dense(p2[o], n_max)); pn[pn == 0] = 1.0
         dirs = np.stack([_dense(mc[k][o], n_max) for k in ("mc_px", "mc_py", "mc_pz")], -1) / pn[..., None]
         d["feat"] = np.nan_to_num(np.concatenate([_dense(ke[o], n_max)[..., None], dirs], -1)).astype(np.float32)
+        from .geometry import token_physics   # here, not at the top: geometry reads this module's field lists
+        d["tok_physics"] = token_physics(d["cls"], d["feat"], vt, d["mask"])
         d["tok_completeness"] = _dense(mc["mc_completeness"][o], n_max).astype(np.float32)
         d["tok_purity"] = _dense(mc["mc_purity"][o], n_max).astype(np.float32)
         # flags

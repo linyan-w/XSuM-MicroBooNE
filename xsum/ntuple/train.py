@@ -22,6 +22,7 @@ from ..train.pfp_stage import make_loaders
 from .cutflow import CUTS, efficiency_purity, numu_cc_signal
 from .dataset import NTupleDataset, NT_EVENT_FIELDS, NT_PFP_FIELDS
 from .generate import analysis_vars, generate, real_events, truth_vars
+from .geometry import N_TOKEN_PHYSICS
 from .transform import DEFAULT_QUANTILE_EVENT, NtEventTransform, NtPfpTransform, PFP_KINDS, design_mask
 
 FLAG_NAMES = ["slice", "matched", "nue", "flash"]
@@ -31,7 +32,15 @@ def _build(c, tf, pfp_dim=None):
     """The model for a fitted event transform (its dim includes the atom flags) and, for the second stage, a PFParticle dim."""
     return Surrogate(c["d_model"], 4, c["n_layers"], c["flow_hidden"], c["flow_layers"], n_classes=c["n_classes"],
                      pfp=pfp_dim is not None, pfp_layers=c.get("pfp_layers", 3), event_dim=tf.dim,
-                     pfp_dim=pfp_dim or 1, vtx_cols=tf.vtx_cols, flash_cols=tf.flash_cols, wrong_vtx_cols=tf.wrong_cols)
+                     pfp_dim=pfp_dim or 1, vtx_cols=tf.vtx_cols, flash_cols=tf.flash_cols, wrong_vtx_cols=tf.wrong_cols,
+                     n_tok_extra=N_TOKEN_PHYSICS if c.get("tok_physics") else 0)
+
+
+def pfp_vertex(ds, rows=None, mask=None):
+    """The reconstructed vertex of every PFParticle row, ds.pfp[rows][mask] order, for the wall coordinates."""
+    v = ds.reco_vtx if rows is None else ds.reco_vtx[rows]
+    m = ds.pfp_mask if mask is None else mask
+    return np.broadcast_to(v[:, None, :], m.shape + (3,))[m]
 
 
 def _loop(model, ld, opt, sched, epochs, device, t0, save, select=lambda va: sum(va.values()), log_every=100):
@@ -59,20 +68,21 @@ def _loop(model, ld, opt, sched, epochs, device, t0, save, select=lambda va: sum
 
 def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda", d_model=128, n_layers=4,
                 flow_hidden=512, flow_layers=4, workers=2, bucket=True, n_events=None, holdout=None,
-                quantile=DEFAULT_QUANTILE_EVENT):
+                quantile=DEFAULT_QUANTILE_EVENT, tok_physics=True):
+    """tok_physics: each true particle also carries its expected range and distance to the wall (xsum.ntuple.geometry)."""
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed); np.random.seed(seed); t0 = time.time()
     ds = NTupleDataset(stems, n_events=n_events)
     apply_holdout(ds, holdout)
     ok = (ds.split == 0) & ds.has_slice
     tf = NtEventTransform(quantile).fit(np.where(design_mask(ds.matched[ok], ds.flash_found[ok]) > 0, ds.event[ok], np.nan), seed)
-    idx, tds, ld = make_loaders(ds, tf, None, bs, seed, workers, bucket)
+    idx, tds, ld = make_loaders(ds, tf, None, bs, seed, workers, bucket, tok_physics)
     print(ds.summary(), flush=True)
     print("event atoms (exact values with their own flag): "
           + (", ".join(f"{NT_EVENT_FIELDS[j]}={a:g}" for j, a, _ in tf.atoms) or "none"), flush=True)
     c = {"layout": "ntuple", "d_model": d_model, "n_layers": n_layers, "flow_hidden": flow_hidden, "flow_layers": flow_layers,
          "n_classes": N_CLASSES, "active_only": False, "n_events": n_events, "seed": seed,
-         "holdout": sorted(int(h) for h in holdout) if holdout else None,
+         "holdout": sorted(int(h) for h in holdout) if holdout else None, "tok_physics": bool(tok_physics),
          "quantile_event": sorted(NT_EVENT_FIELDS[j] for j, cl in enumerate(tf.cols) if cl.kind == "quantile"),
          "stems": [stems] if isinstance(stems, str) else list(stems)}
     model = _build(c, tf).to(device)
@@ -86,7 +96,8 @@ def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda
 
 
 def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, device="cuda", pfp_layers=3, workers=2,
-              bucket=True, only_pfp=True, n_events=None, quantile=None):
+              bucket=True, only_pfp=True, n_events=None, quantile=None, geometry=True):
+    """geometry: generate the track geometry in wall coordinates (xsum.ntuple.geometry)."""
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed); np.random.seed(seed); t0 = time.time()
     ck = torch.load(init_from, map_location=device, weights_only=False); c = dict(ck["config"], pfp_layers=pfp_layers)
@@ -94,9 +105,9 @@ def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, de
     apply_holdout(ds, c.get("holdout"))
     tf = NtEventTransform.from_state(ck["transform"])
     rows = ds.pfp_mask & ((ds.split == 0) & ds.has_slice)[:, None]
-    ptf = NtPfpTransform(quantile).fit(ds.pfp[rows], seed)
-    c["quantile_pfp"] = sorted(ptf.quantile)
-    idx, tds, ld = make_loaders(ds, tf, ptf, bs, seed, workers, bucket)
+    ptf = NtPfpTransform(quantile, geometry).fit(ds.pfp[rows], seed, pfp_vertex(ds, mask=rows))
+    c["quantile_pfp"] = sorted(ptf.quantile); c["pfp_geometry"] = bool(geometry)
+    idx, tds, ld = make_loaders(ds, tf, ptf, bs, seed, workers, bucket, c.get("tok_physics", False))
     model = _build(c, tf, ptf.dim).to(device)
     missing, unexpected = model.load_state_dict(ck["model"], strict=False)
     print(f"PFParticle stage: {int(ds.pfp_mask.sum())} PFParticles, {ptf.dim} model columns; warm start: {len(missing)} new tensors", flush=True)
@@ -153,10 +164,10 @@ def eval_rows(ds, split, interaction=None):
     return rows
 
 
-def eval_loader(ds, rows, tf, ptf, bs, seed):
+def eval_loader(ds, rows, tf, ptf, bs, seed, tok_physics=False):
     from torch.utils.data import DataLoader
     from ..data.torch_data import TorchEvents, collate
-    return DataLoader(TorchEvents(ds, rows, tf, ptf, seed), batch_size=bs, shuffle=False, collate_fn=collate)
+    return DataLoader(TorchEvents(ds, rows, tf, ptf, seed, tok_physics), batch_size=bs, shuffle=False, collate_fn=collate)
 
 
 @torch.no_grad()
@@ -173,7 +184,8 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
     ds = NTupleDataset(stems, n_events=n_events if n_events is not None else c.get("n_events"))
     apply_holdout(ds, c.get("holdout"))
     idx = eval_rows(ds, split, interaction)
-    G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, bs, seed), n_steps, device, seed, pool)
+    G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, bs, seed, c.get("tok_physics", False)), n_steps, device,
+                 seed, pool)
     R = real_events(ds, idx); S = G["S"]
     has = R["slice"]; sl = G["slice"]
     M = {"split": split, "n_events": int(len(idx)), "interaction": list(interaction) if interaction else None,
@@ -212,7 +224,9 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
         M["pfp"] = {f: sample_vs_real_1d(pr[np.isfinite(pr[:, j]), j], pf[np.isfinite(pf[:, j]), j])
                     for j, f in enumerate(NT_PFP_FIELDS) if np.isfinite(pr[:, j]).sum() > 1 and np.isfinite(pf[:, j]).sum() > 1}
         M["n_pfp_real"], M["n_pfp_sampled"] = int(len(pr)), int(len(pf))
-        xpr = ptf.forward(pr, np.random.default_rng(seed)); xpf = ptf.forward(pf, np.random.default_rng(seed + 1))
+        vr = np.broadcast_to(R["vtx"][:, None, :], R["pmask"].shape + (3,))[R["pmask"]]
+        vf = np.broadcast_to(G["vtx"][:, None, :], G["pmask"].shape + (3,))[G["pmask"]]
+        xpr = ptf.forward(pr, np.random.default_rng(seed), vr); xpf = ptf.forward(pf, np.random.default_rng(seed + 1), vf)
         M["classifier_auc_pfp"] = _auc(xpr[:, ptf.cont_cols], xpf[:, ptf.cont_cols], seed)
         M["auc_by_variable_pfp"] = _auc_by_column(pr, pf, NT_PFP_FIELDS, seed)
         M["pfp_atoms"] = {NT_PFP_FIELDS[j]: [a for a, _ in v] for j, v in ptf.atoms.items()}

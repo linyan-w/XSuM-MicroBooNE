@@ -36,6 +36,7 @@ import numpy as np
 from scipy.special import ndtr, ndtri
 
 from .dataset import NT_EVENT_FIELDS, NT_PFP_FIELDS, VTX_COLS, WRONG_VTX_COLS, FLASH_COLS
+from .geometry import ENCODED, TrackGeometry
 
 CLIP = 8.0
 VALID_MIN = 0.005
@@ -286,9 +287,20 @@ class NtEventTransform:
 class NtPfpTransform:
     """The 59 raw PFParticle columns <-> model space (dim depends on which columns earn a validity flag or atoms at fit)."""
 
-    def __init__(self, quantile=None):
+    def __init__(self, quantile=None, geometry=False):
+        """geometry: generate the track geometry in wall coordinates (xsum.ntuple.geometry); every call then needs the
+        reconstructed vertex of each row, vtx [n, 3]."""
         self.cols = {}; self.valid_flag = []; self.layout = []; self.atoms = {}   # column -> [(value, tolerance)]
         self.quantile = _quantile_set(quantile, PFP_KINDS)
+        self.geometry = TrackGeometry() if geometry else None
+        self.kinds = dict(PFP_KINDS, **(ENCODED if geometry else {}))
+
+    def _encode(self, P, vtx):
+        if self.geometry is None:
+            return np.asarray(P, np.float64)
+        if vtx is None:
+            raise ValueError("this PFParticle transform works in wall coordinates: pass the reconstructed vertex, vtx")
+        return self.geometry.encode(P, vtx)
 
     def _build_layout(self):
         self.layout = []   # (raw column, role) per model column; role "value", "valid" or ("atom", k)
@@ -301,7 +313,7 @@ class NtPfpTransform:
         self.dim = len(self.layout)
         self.names = [NT_PFP_FIELDS[j] + ("" if r == "value" else "_valid" if r == "valid" else f"_is_{self.atoms[j][r[1]][0]:g}")
                       for j, r in self.layout]
-        self.cont_cols = [i for i, (j, r) in enumerate(self.layout) if r == "value" and PFP_KINDS[NT_PFP_FIELDS[j]] != "flag"]
+        self.cont_cols = [i for i, (j, r) in enumerate(self.layout) if r == "value" and self.kinds[NT_PFP_FIELDS[j]] != "flag"]
 
     def _at_any(self, j, v):
         out = np.zeros(len(v), bool)
@@ -314,28 +326,31 @@ class NtPfpTransform:
         trk = P[:, _TRK] > 0.5; shr = P[:, _SHR] > 0.5
         return {None: np.ones(len(P), bool), "trk": trk, "shr": shr}
 
-    def fit(self, P, seed=0):
-        P = np.asarray(P, np.float64); rng = np.random.default_rng(seed); pres = self._present(P)
+    def fit(self, P, seed=0, vtx=None):
+        P = np.asarray(P, np.float64)
+        if self.geometry is not None:
+            self.geometry.fit(P, vtx)
+        P = self._encode(P, vtx); rng = np.random.default_rng(seed); pres = self._present(P)
         self.valid_flag = []; self.atoms = {}
         for j, f in enumerate(NT_PFP_FIELDS):
-            k = PFP_KINDS[f]; inblock = pres[PFP_GROUP[j]]
+            k = self.kinds[f]; inblock = pres[PFP_GROUP[j]]
             if k != "flag" and inblock.any() and np.isnan(P[inblock, j]).mean() > VALID_MIN:
                 self.valid_flag.append(j)
             found = find_atoms(P[inblock, j], k)
             if found:
                 self.atoms[j] = found
-            self.cols[j] = _Columns("quantile" if f in self.quantile else k)
+            self.cols[j] = _Columns("quantile" if f in self.quantile else k)   # kinds of the repurposed columns: geometry.ENCODED
             if k != "flag":
                 v = P[inblock, j]
                 self.cols[j].fit(np.where(self._at_any(j, v), np.nan, v), rng)   # the continuous part only
         self._build_layout()
         return self
 
-    def forward(self, P, rng):
-        P = np.asarray(P, np.float64); n = len(P); pres = self._present(P)
+    def forward(self, P, rng, vtx=None):
+        P = self._encode(P, vtx); n = len(P); pres = self._present(P)
         x = rng.standard_normal((n, self.dim))
         for i, (j, role) in enumerate(self.layout):
-            f = NT_PFP_FIELDS[j]; k = PFP_KINDS[f]; v = P[:, j]
+            f = NT_PFP_FIELDS[j]; k = self.kinds[f]; v = P[:, j]
             ok = pres[PFP_GROUP[j]] & np.isfinite(v)
             if role == "valid":
                 x[:, i] = _dequant(ok, rng); continue
@@ -347,8 +362,10 @@ class NtPfpTransform:
             x[ok, i] = self.cols[j].forward(v[ok], rng)
         return x.astype(np.float32)
 
-    def inverse(self, x):
+    def inverse(self, x, vtx=None):
         x = np.asarray(x, np.float64); n = len(x)
+        if self.geometry is not None and vtx is None:
+            raise ValueError("this PFParticle transform works in wall coordinates: pass the reconstructed vertex, vtx")
         P = np.full((n, len(NT_PFP_FIELDS)), np.nan)
         valid = {j: np.ones(n, bool) for j in range(len(NT_PFP_FIELDS))}
         atom_flags = {}
@@ -361,7 +378,7 @@ class NtPfpTransform:
             if role != "value":
                 continue
             f = NT_PFP_FIELDS[j]
-            if PFP_KINDS[f] == "flag":
+            if self.kinds[f] == "flag":
                 P[:, j] = np.where(x[:, i] > 0, 2.0, 3.0) if f == "generation" else (x[:, i] > 0).astype(float)
             else:
                 P[:, j] = np.where(valid[j], self.cols[j].inverse(x[:, i]), np.nan)
@@ -373,15 +390,19 @@ class NtPfpTransform:
             g = PFP_GROUP[j]
             if g is not None:
                 P[~pres[g], j] = np.nan
-        return P
+        return P if self.geometry is None else self.geometry.decode(P, vtx)
 
     def state(self):
         return {"valid_flag": self.valid_flag, "cols": {str(j): c.state() for j, c in self.cols.items()},
-                "atoms": {str(j): [list(a) for a in v] for j, v in self.atoms.items()}}
+                "atoms": {str(j): [list(a) for a in v] for j, v in self.atoms.items()},
+                "geometry": None if self.geometry is None else self.geometry.state()}
 
     @classmethod
     def from_state(cls, s):
-        t = cls(); t.valid_flag = list(s["valid_flag"])
+        geo = s.get("geometry")   # none before wall coordinates existed
+        t = cls(geometry=geo is not None); t.valid_flag = list(s["valid_flag"])
+        if geo is not None:
+            t.geometry = TrackGeometry.from_state(geo)
         t.cols = {int(j): _Columns.from_state(c) for j, c in s["cols"].items()}
         t.atoms = {int(j): [tuple(map(float, a)) for a in v] for j, v in s.get("atoms", {}).items()}
         t._build_layout(); return t

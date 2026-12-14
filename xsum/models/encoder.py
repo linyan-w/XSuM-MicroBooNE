@@ -11,16 +11,17 @@ KE_FLOOR = 1e-3  # GeV, below the 10 MeV cut; keeps log(T) finite on padding
 
 
 def token_features(feat):
-    """feat [..., 4] = (T [GeV], dx, dy, dz) -> (log T, asinh(T / 0.3 GeV), dx, dy, dz)."""
+    """feat [..., 4 + k] = (T [GeV], dx, dy, dz, k extra) -> (log T, asinh(T / 0.3 GeV), dx, dy, dz, k extra). The extras
+    are already on a sensible scale (the NTuple layout's range and distance to the wall, xsum.ntuple.geometry)."""
     T = feat[..., :1].clamp_min(KE_FLOOR)
-    return torch.cat([torch.log(T), torch.asinh(T / 0.3), feat[..., 1:4]], -1)
+    return torch.cat([torch.log(T), torch.asinh(T / 0.3), feat[..., 1:]], -1)
 
 
 class SetEncoder(nn.Module):
-    def __init__(self, d_model=128, n_heads=4, n_layers=4, d_ff=256, dropout=0.0, n_ctx=3, n_classes=N_CLASSES):
+    def __init__(self, d_model=128, n_heads=4, n_layers=4, d_ff=256, dropout=0.0, n_ctx=3, n_classes=N_CLASSES, n_extra=0):
         super().__init__()
         self.cls_emb = nn.Embedding(n_classes, d_model)
-        self.feat_mlp = nn.Sequential(nn.Linear(5, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+        self.feat_mlp = nn.Sequential(nn.Linear(5 + n_extra, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.ctx_mlp = nn.Sequential(nn.Linear(n_ctx, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.global_tok = nn.Parameter(torch.zeros(1, 1, d_model))
         layer = nn.TransformerEncoderLayer(d_model, n_heads, d_ff, dropout, activation="gelu", batch_first=True, norm_first=True)

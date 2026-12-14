@@ -31,6 +31,10 @@ ap.add_argument("--holdout-interaction", type=int, nargs="*", default=None,
 ap.add_argument("--quantile-event", default=",".join(DEFAULT_QUANTILE_EVENT),
                 help="event columns given a quantile (empirical CDF) transform: names, comma-separated, 'all' or 'none'")
 ap.add_argument("--quantile-pfp", default="none", help="the same for PFParticle columns (default none)")
+ap.add_argument("--no-tok-physics", action="store_true",
+                help="leave out each true particle's expected range and distance to the wall (the ablation: the encoder sees kinetic energy and direction only)")
+ap.add_argument("--no-geometry", action="store_true",
+                help="generate track lengths and end points directly instead of in wall coordinates (the ablation)")
 ap.add_argument("--eval-interaction", type=int, nargs="*", default=None,
                 help="evaluate on events of these interaction codes only (writes eval_int<codes>/)")
 a = ap.parse_args()
@@ -39,10 +43,10 @@ ev, pf = out / "event" / "model.pt", out / "pfp" / "model.pt"
 if not ev.exists():
     train_event(a.stems, out / "event", a.epochs_event, a.bs, seed=a.seed, device=a.device, d_model=a.d_model, n_layers=a.n_layers,
                 flow_hidden=a.flow_hidden, flow_layers=a.flow_layers, workers=a.workers, n_events=a.n_events,
-                holdout=a.holdout_interaction, quantile=a.quantile_event)
+                holdout=a.holdout_interaction, quantile=a.quantile_event, tok_physics=not a.no_tok_physics)
 if not pf.exists():
     train_pfp(a.stems, out / "pfp", ev, a.epochs_pfp, a.bs, seed=a.seed, device=a.device, pfp_layers=a.pfp_layers, workers=a.workers,
-              n_events=a.n_events, quantile=a.quantile_pfp)
+              n_events=a.n_events, quantile=a.quantile_pfp, geometry=not a.no_geometry)
 ev_dir = out / ("eval" + ("_int" + "_".join(map(str, a.eval_interaction)) if a.eval_interaction else ""))
 M = evaluate(pf, a.stems, ev_dir, a.device, a.steps, a.seed, a.eval_split, a.bs, a.n_events, pool=not a.no_pool,
              interaction=a.eval_interaction)
