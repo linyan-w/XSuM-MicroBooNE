@@ -53,7 +53,7 @@ def _sigmoid(u):
 
 
 class EventTransform:
-    def __init__(self, clip: float = 8.0, logit_eps: float = LOGIT_EPS, flash_window: str = "fixed"):
+    def __init__(self, clip: float = 8.0, logit_eps: float = LOGIT_EPS, flash_window: str = "fit"):
         self.clip = clip
         self.logit_eps = logit_eps   # the nu score and the flash time; too small and edge values become lone spikes
         # "fixed": the logit maps the nominal 3-5 us window. "fit": it maps the range the flashes actually occupy, so the

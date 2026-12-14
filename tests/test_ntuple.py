@@ -101,3 +101,27 @@ def test_pfparticles(both):
         assert np.allclose(got[both_ok], raw[both_ok], rtol=1e-5, atol=1e-4), f
     assert np.array_equal(P[..., NT_PFP_FIELDS.index("has_trk_fit")][ds.pfp_mask] > 0,
                           np.isfinite(P[..., NT_PFP_FIELDS.index("trk_len")][ds.pfp_mask]))
+
+
+def test_atoms_come_back_exactly(both):
+    # the bookkeeping values (CosmicIP 9999, a contained fraction of exactly 0 or 1, the MCS cap) must survive the
+    # transforms exactly, or analysis code that compares them with == quietly breaks
+    from xsum.ntuple.transform import NtEventTransform, NtPfpTransform, design_mask
+    ds, _ = both
+    h = ds.has_slice
+    y = np.where(design_mask(ds.matched[h], ds.flash_found[h]) > 0, ds.event[h], np.nan)
+    tf = NtEventTransform().fit(y)
+    assert ("cosmic_ip", 9999.0) in [(NT_EVENT_FIELDS[j], a) for j, a, _ in tf.atoms]
+    x, m = tf.forward(y); r = tf.inverse(x, m)
+    for j, a, t in tf.atoms:
+        at = np.isfinite(y[:, j]) & (np.abs(y[:, j] - a) <= t)
+        assert at.any() and np.all(r[at, j] == a), NT_EVENT_FIELDS[j]
+    assert NtEventTransform.from_state(tf.state()).dim == tf.dim == len(NT_EVENT_FIELDS) + len(tf.atoms)
+    P = ds.pfp[ds.pfp_mask]
+    ptf = NtPfpTransform().fit(P)
+    Q = ptf.inverse(ptf.forward(P, np.random.default_rng(0)))
+    assert np.array_equal(np.isfinite(P), np.isfinite(Q))
+    for j, atoms in ptf.atoms.items():
+        for a, t in atoms:
+            at = np.isfinite(P[:, j]) & (np.abs(P[:, j] - a) <= t)
+            assert np.all(Q[at, j] == a), NT_PFP_FIELDS[j]

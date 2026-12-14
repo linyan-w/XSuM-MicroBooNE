@@ -24,6 +24,7 @@ ap.add_argument("--d-model", type=int, default=128); ap.add_argument("--n-layers
 ap.add_argument("--flow-hidden", type=int, default=512); ap.add_argument("--flow-layers", type=int, default=4)
 ap.add_argument("--pfp-layers", type=int, default=3); ap.add_argument("--n-events", type=int, default=None)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--no-pool", action="store_true", help="generate cosmic-dominated slices with the flows instead of drawing them from the real pool")
 a = ap.parse_args()
 out = pathlib.Path(a.out_dir)
 ev, pf = out / "event" / "model.pt", out / "pfp" / "model.pt"
@@ -33,9 +34,12 @@ if not ev.exists():
 if not pf.exists():
     train_pfp(a.stems, out / "pfp", ev, a.epochs_pfp, a.bs, seed=a.seed, device=a.device, pfp_layers=a.pfp_layers, workers=a.workers,
               n_events=a.n_events)
-M = evaluate(pf, a.stems, out / "eval", a.device, a.steps, a.seed, a.eval_split, a.bs, a.n_events)
+M = evaluate(pf, a.stems, out / "eval", a.device, a.steps, a.seed, a.eval_split, a.bs, a.n_events, pool=not a.no_pool)
 print(json.dumps({"rates": M["rates"], "auc_slice": M["flags"]["slice"]["auc"], "classifier_auc_event": M["classifier_auc_event"],
                   "classifier_auc_pfp": M.get("classifier_auc_pfp")}, indent=1, default=float))
 for r_f, r_s in zip(M["cutflow"]["full_sim"], M["cutflow"]["surrogate"]):
     print(f"  {r_f['cut']:20s} efficiency {r_f['efficiency']:.3f} vs {r_s['efficiency']:.3f}   purity {r_f['purity']:.3f} vs {r_s['purity']:.3f}")
+for key in ("auc_by_variable_event", "auc_by_variable_pfp"):
+    worst = sorted(M.get(key, {}).items(), key=lambda kv: -kv[1])[:8]
+    print(f"{key} (worst 8): " + ", ".join(f"{k} {v:.3f}" for k, v in worst))
 print(f"figures: {out / 'eval' / 'figures'}")

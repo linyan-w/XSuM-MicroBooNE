@@ -26,8 +26,8 @@ from .transform import NtEventTransform, NtPfpTransform, PFP_KINDS, design_mask
 FLAG_NAMES = ["slice", "matched", "nue", "flash"]
 
 
-def _build(c, pfp_dim=None):
-    tf = NtEventTransform
+def _build(c, tf, pfp_dim=None):
+    """The model for a fitted event transform (its dim includes the atom flags) and, for the second stage, a PFParticle dim."""
     return Surrogate(c["d_model"], 4, c["n_layers"], c["flow_hidden"], c["flow_layers"], n_classes=c["n_classes"],
                      pfp=pfp_dim is not None, pfp_layers=c.get("pfp_layers", 3), event_dim=tf.dim,
                      pfp_dim=pfp_dim or 1, vtx_cols=tf.vtx_cols, flash_cols=tf.flash_cols, wrong_vtx_cols=tf.wrong_cols)
@@ -65,10 +65,12 @@ def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda
     tf = NtEventTransform().fit(np.where(design_mask(ds.matched[ok], ds.flash_found[ok]) > 0, ds.event[ok], np.nan), seed)
     idx, tds, ld = make_loaders(ds, tf, None, bs, seed, workers, bucket)
     print(ds.summary(), flush=True)
+    print("event atoms (exact values with their own flag): "
+          + (", ".join(f"{NT_EVENT_FIELDS[j]}={a:g}" for j, a, _ in tf.atoms) or "none"), flush=True)
     c = {"layout": "ntuple", "d_model": d_model, "n_layers": n_layers, "flow_hidden": flow_hidden, "flow_layers": flow_layers,
          "n_classes": N_CLASSES, "active_only": False, "n_events": n_events,
          "stems": [stems] if isinstance(stems, str) else list(stems)}
-    model = _build(c).to(device)
+    model = _build(c, tf).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=max(1, epochs * len(ld["train"])), pct_start=0.05)
     print(f"event stage: {sum(p.numel() for p in model.parameters())/1e6:.2f} M parameters, {len(idx['train'])} train events", flush=True)
@@ -88,9 +90,10 @@ def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, de
     rows = ds.pfp_mask & ((ds.split == 0) & ds.has_slice)[:, None]
     ptf = NtPfpTransform().fit(ds.pfp[rows], seed)
     idx, tds, ld = make_loaders(ds, tf, ptf, bs, seed, workers, bucket)
-    model = _build(c, ptf.dim).to(device)
+    model = _build(c, tf, ptf.dim).to(device)
     missing, unexpected = model.load_state_dict(ck["model"], strict=False)
     print(f"PFParticle stage: {int(ds.pfp_mask.sum())} PFParticles, {ptf.dim} model columns; warm start: {len(missing)} new tensors", flush=True)
+    print("PFParticle atoms: " + (", ".join(f"{NT_PFP_FIELDS[j]}=" + "/".join(f"{a:g}" for a, _ in v) for j, v in ptf.atoms.items()) or "none"), flush=True)
     if only_pfp:
         for n_, p_ in model.named_parameters(): p_.requires_grad = n_.startswith("pfpflow.")
     opt = torch.optim.AdamW([p_ for p_ in model.parameters() if p_.requires_grad], lr=lr, weight_decay=1e-4)
@@ -105,8 +108,9 @@ def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, de
 def load_model(path, device="cuda"):
     ck = torch.load(path, map_location=device, weights_only=False); c = ck["config"]
     ptf = NtPfpTransform.from_state(ck["pfp_transform"]) if "pfp_transform" in ck else None
-    m = _build(c, ptf.dim if ptf else None).to(device); m.load_state_dict(ck["model"]); m.eval()
-    return m, NtEventTransform.from_state(ck["transform"]), ptf, c
+    tf = NtEventTransform.from_state(ck["transform"])
+    m = _build(c, tf, ptf.dim if ptf else None).to(device); m.load_state_dict(ck["model"]); m.eval()
+    return m, tf, ptf, c
 
 
 @torch.no_grad()
@@ -123,22 +127,46 @@ def sample(model, ld, n_steps, device, seed):
     return out
 
 
-def _auc(Xr, Xf, seed):
+def cosmic_pool(ds, idx, need, rng):
+    """For each event in `need` (a sampled slice that is not neutrino-dominated), the row of a real training-split event
+    whose slice is cosmic-dominated, drawn from the same side of the active-volume boundary; -1 elsewhere. A cosmic slice
+    says nothing about the neutrino, so its record (vertex, scores, PFParticles) is taken whole from the pool rather than
+    generated, the design of the open-sample technote and the way XSuM-MINERvA draws its dead-time variable. Drawing it
+    keeps what a flow would smear: cosmic vertices piled up on the detector walls, outside the fiducial volume."""
+    pool = (ds.split == 0) & ds.has_slice & ~ds.matched
+    out = np.full(len(idx), -1); av = ds.in_active_volume[idx]
+    for side in (False, True):
+        cand = np.where(pool & (ds.in_active_volume == side))[0]; w = need & (av == side)
+        if len(cand) and w.any():
+            out[w] = rng.choice(cand, int(w.sum()))
+    return out
+
+
+def _auc(Xr, Xf, seed, max_iter=200):
     n = min(len(Xr), len(Xf))
     if n < 20:
         return float("nan")
     rng = np.random.default_rng(seed); Xr, Xf = Xr[rng.permutation(len(Xr))[:n]], Xf[rng.permutation(len(Xf))[:n]]
     X = np.concatenate([Xr, Xf]); y = np.r_[np.ones(n), np.zeros(n)]; h = n // 2
     tr = np.r_[np.arange(h), n + np.arange(h)]; ts = np.r_[np.arange(h, n), n + np.arange(h, n)]
-    c = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, early_stopping=True, random_state=seed).fit(X[tr], y[tr])
+    c = HistGradientBoostingClassifier(max_iter=max_iter, learning_rate=0.1, early_stopping=True, random_state=seed).fit(X[tr], y[tr])
     return float(roc_auc_score(y[ts], c.predict_proba(X[ts])[:, 1]))
 
 
+def _auc_by_column(R, F, names, seed, n_max=60_000):
+    """Single-column classifier AUC, raw values with NaN where a column does not exist (the classifier handles it)."""
+    rng = np.random.default_rng(seed)
+    R = R[rng.permutation(len(R))[:n_max]]; F = F[rng.permutation(len(F))[:n_max]]
+    return {nm: _auc(R[:, j:j + 1], F[:, j:j + 1], seed, max_iter=100) for j, nm in enumerate(names)
+            if np.isfinite(R[:, j]).any() or np.isfinite(F[:, j]).any()}
+
+
 @torch.no_grad()
-def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="test", bs=512, n_events=None):
+def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="test", bs=512, n_events=None, pool=True):
     """Flags, multiplicity, event and PFParticle marginals, classifier closure, and the nu_mu CC cut-flow, full simulation
     (the NTuple) against the surrogate on the same events. split: test | all (all is in-sample: it checks the plumbing,
-    not the physics)."""
+    not the physics). pool: cosmic-dominated slices take their record from the real pool (cosmic_pool) instead of the
+    flows. Both sides of every classifier go through the same transform, so they differ only in what was sampled."""
     out = pathlib.Path(out_dir); (out / "figures").mkdir(parents=True, exist_ok=True)
     model, tf, ptf, c = load_model(path, device)
     ds = NTupleDataset(stems, n_events=n_events if n_events is not None else c.get("n_events"))
@@ -151,8 +179,18 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
         idx = idx_all["test"]; ld_eval = ld["test"]
     S = sample(model, ld_eval, n_steps, device, seed)
     has = ds.has_slice[idx]; sl = S["slice"]
+    yfa = tf.inverse(S["x"], S["dmask"])                     # decoded event vector of every sampled event
+    matched_f = S["cflags"][:, 0] > 0
+    pick = cosmic_pool(ds, idx, sl & ~matched_f, np.random.default_rng(seed + 1)) if pool else np.full(len(idx), -1)
+    pw = pick >= 0
+    if pw.any():
+        yfa[pw] = ds.event[pick[pw]]
+        S["cflags"][pw, 1] = ds.is_nue_slice[pick[pw]]
+        S["npfp"][pw] = np.clip(ds.n_pfp[pick[pw]] - 1, 0, N_PFP_CLASSES - 1)
     flags = np.stack([ds.has_slice, ds.matched, ds.is_nue_slice, ds.flash_found], 1)[idx]
-    M = {"split": split, "n_events": int(len(idx)), "flags": {"slice": binary_metrics(has.astype(int), S["p"][:, 0])}}
+    M = {"split": split, "n_events": int(len(idx)), "cosmic_pool": bool(pool), "n_pooled": int(pw.sum()),
+         "event_atoms": [[NT_EVENT_FIELDS[j], a] for j, a, _ in tf.atoms],
+         "flags": {"slice": binary_metrics(has.astype(int), S["p"][:, 0])}}
     for j, k in enumerate(FLAG_NAMES[1:], start=1):
         if len(np.unique(flags[has, j])) > 1:
             M["flags"][k] = binary_metrics(flags[has, j].astype(int), S["p"][has, j])
@@ -165,31 +203,40 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
     M["multiplicity"]["marginal_sampled"] = np.bincount(S["npfp"][sl], minlength=N_PFP_CLASSES).tolist()
     # event vector: real and sampled, decoded
     yr = np.where(design_mask(ds.matched[idx], ds.flash_found[idx]) > 0, ds.event[idx], np.nan)[has]
-    yf = tf.inverse(S["x"], S["dmask"])[sl]
+    yf = yfa[sl]
     M["event"] = {n: sample_vs_real_1d(yr[np.isfinite(yr[:, j]), j], yf[np.isfinite(yf[:, j]), j]) for j, n in enumerate(NT_EVENT_FIELDS)}
-    xr, mr = tf.forward(yr); xf = S["x"][sl]
-    M["classifier_auc_event"] = _auc(np.concatenate([flags[has, 1:4], yn[has][:, None], xr], 1),
-                                     np.concatenate([S["cflags"][sl], S["npfp"][sl][:, None], xf], 1), seed)
-    # reconstructed vertex of each sampled event: true + residual when matched, the absolute position when not
-    yfa = tf.inverse(S["x"], S["dmask"])
-    matched_f = S["cflags"][:, 0] > 0
+    xr, _ = tf.forward(yr, seed); xf, _ = tf.forward(yf, seed + 1)
+    fr = np.concatenate([flags[has, 1:4], yn[has][:, None]], 1).astype(float)
+    ff = np.concatenate([S["cflags"][sl], S["npfp"][sl][:, None]], 1).astype(float)
+    M["classifier_auc_event"] = _auc(np.concatenate([fr, xr], 1), np.concatenate([ff, xf], 1), seed)
+    M["auc_by_variable_event"] = _auc_by_column(np.concatenate([fr, yr], 1), np.concatenate([ff, yf], 1),
+                                                ["matched", "nue", "flash", "npfp"] + list(NT_EVENT_FIELDS), seed)
+    # reconstructed vertex of each sampled event: true + residual when matched, the absolute position when not (a
+    # pooled record carries its own absolute vertex)
     vtx_f = np.where(matched_f[:, None], ds.ctx[idx] + yfa[:, 0:3], yfa[:, 3:6])
     topo_f = yfa[:, NT_EVENT_FIELDS.index("topological_score")]
     sig = numu_cc_signal(ds.is_cc[idx], ds.nu_pdg[idx], ds.ctx[idx])
     real_pass = numu_cc_cuts(ds.has_slice[idx], ds.reco_vtx[idx], ds.event[idx, NT_EVENT_FIELDS.index("topological_score")],
                              ds.pfp[idx], ds.pfp_mask[idx])
     if ptf is not None:
-        n = len(idx); Nf = S["pfp"].shape[1]
-        Pf = np.full((n, Nf, len(NT_PFP_FIELDS)), np.nan); pm = S["pmask"] & sl[:, None]
+        n = len(idx); Nf = max(S["pfp"].shape[1], ds.pfp.shape[1])
+        Pf = np.full((n, Nf, len(NT_PFP_FIELDS)), np.nan); pm = np.zeros((n, Nf), bool)
+        pm[:, :S["pmask"].shape[1]] = S["pmask"] & sl[:, None]
         if pm.any():
-            Pf[pm] = ptf.inverse(S["pfp"][pm])
+            Pf[pm] = ptf.inverse(S["pfp"][pm[:, :S["pfp"].shape[1]]])
+        if pw.any():
+            k = ds.pfp.shape[1]
+            Pf[pw] = np.nan; pm[pw] = False
+            Pf[pw, :k] = ds.pfp[pick[pw]]; pm[pw, :k] = ds.pfp_mask[pick[pw]]
         sur_pass = numu_cc_cuts(sl, vtx_f, topo_f, Pf, pm)
         pr = ds.pfp[idx][ds.pfp_mask[idx]]; pf = Pf[pm]
         M["pfp"] = {f: sample_vs_real_1d(pr[np.isfinite(pr[:, j]), j], pf[np.isfinite(pf[:, j]), j])
                     for j, f in enumerate(NT_PFP_FIELDS) if np.isfinite(pr[:, j]).sum() > 1 and np.isfinite(pf[:, j]).sum() > 1}
         M["n_pfp_real"], M["n_pfp_sampled"] = int(len(pr)), int(len(pf))
-        xpr = ptf.forward(pr, np.random.default_rng(seed)); xpf = S["pfp"][pm]
+        xpr = ptf.forward(pr, np.random.default_rng(seed)); xpf = ptf.forward(pf, np.random.default_rng(seed + 1))
         M["classifier_auc_pfp"] = _auc(xpr[:, ptf.cont_cols], xpf[:, ptf.cont_cols], seed)
+        M["auc_by_variable_pfp"] = _auc_by_column(pr, pf, NT_PFP_FIELDS, seed)
+        M["pfp_atoms"] = {NT_PFP_FIELDS[j]: [a for a, _ in v] for j, v in ptf.atoms.items()}
         M["cutflow"] = {"full_sim": efficiency_purity(real_pass, sig), "surrogate": efficiency_purity(sur_pass, sig)}
         _cutflow_figure(M["cutflow"], out / "figures" / "cutflow_numu_cc.png", split)
         _pfp_figure(pr, pf, out / "figures" / "pfp_marginals.png")

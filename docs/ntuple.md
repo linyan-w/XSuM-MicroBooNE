@@ -39,6 +39,25 @@ the one to look at first.
 | Event vector (16) | vertex residual for a matched slice, absolute vertex for a cosmic-dominated one; topological score, flash-match score, flash PE/y/z/time, CosmicIP, contained fraction, reconstructed neutrino and slice energies |
 | PFParticles (59 raw, ~75 model columns) | generation, track score, hits per plane, start offset; the track-fit block (length, start, end, direction, range and MCS momentum, proton and muon energy, LLR PID and chi2 per plane, dE/dx, hits) and the shower-fit block (energy and dE/dx per plane, start, distance, angles, track-fit dE/dx, PID, Moliere radius), each with a presence flag; columns that can fail inside a block get their own validity flag |
 
+## Exact values and cosmic slices
+
+Two things a flow can't do well are handled outside it:
+
+- **Exact values** (atoms). CosmicIP = 9999, a contained fraction of exactly 0 or 1, the MCS fit's 15 GeV cap, an LLR of
+  exactly 0, a shower energy of exactly 0: bookkeeping values that a flow can only approximate and a classifier spots at
+  once. Any exact value holding at least 1% of a column gets its own flag, found from the data when the transform is
+  fitted, and is written back exactly. The training log lists them (`event atoms`, `PFParticle atoms`).
+- **Cosmic-dominated slices** are not generated. Their whole record (vertex, scores, PFParticles) is drawn from real
+  training-split cosmic slices on the same side of the active-volume boundary, as the open-sample technote designed and
+  as XSuM-MINERvA draws its dead-time variable. That keeps the cosmic vertices piled up on the detector walls, outside
+  the fiducial volume, which a flow smears inward. `--no-pool` switches it off for comparison.
+
+The evaluation reports, besides the overall closure, a single-variable classifier AUC for every column
+(`auc_by_variable_event`, `auc_by_variable_pfp` in `metrics.json`; the training log prints the worst eight), and both
+sides of every classifier pass through the same transform.
+
+A statistics curve: `N_EVENTS=200000 OUT=reports/nt_200k sbatch -A <project>_g scripts/nersc/train_ntuple.sh`.
+
 ## Known quirks of the trimmed Run 1 overlay NTuples
 
 Worth knowing before they cost anyone an afternoon:

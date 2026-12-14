@@ -4,6 +4,7 @@
 #   export XSUM_ENV=/pscratch/sd/<initial>/<user>/xsum-env
 #   sbatch -A <project>_g scripts/nersc/train_ntuple.sh
 #   STEMS="data/ntuple/run1" OUT=reports/nt sbatch -A <project>_g scripts/nersc/train_ntuple.sh   # the defaults, spelled out
+#   N_EVENTS=200000 OUT=reports/nt_200k sbatch -A <project>_g scripts/nersc/train_ntuple.sh       # a subset (statistics curve)
 # Finished stages are skipped, so if the wall clock runs out, resubmit the same line and it carries on from there.
 #SBATCH -C gpu
 #SBATCH -q shared
@@ -17,6 +18,7 @@ set -euo pipefail
 module load conda
 conda activate "${XSUM_ENV:?set XSUM_ENV to your conda env before sbatch}"
 STEMS=${STEMS:-data/ntuple/run1}; OUT=${OUT:-reports/nt}
+EXTRA=""; [ -n "${N_EVENTS:-}" ] && EXTRA="--n-events $N_EVENTS"
 python -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
-python -u scripts/train/train_ntuple.py "$OUT" --stems $STEMS --device cuda
+python -u scripts/train/train_ntuple.py "$OUT" --stems $STEMS --device cuda $EXTRA
 echo "done: $OUT"

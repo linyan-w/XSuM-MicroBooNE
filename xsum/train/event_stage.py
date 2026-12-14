@@ -39,7 +39,7 @@ def to_dev(b, dev):
 
 def train(stems, out_dir, epochs=20, bs=512, lr=3e-4, seed=0, device="cuda", d_model=128, n_layers=4,
           flow_hidden=512, flow_layers=4, active_only=False, log_every=100, init_seed=None, bucket=True, workers=2,
-          logit_eps=1e-3, flash_window="fixed"):
+          logit_eps=1e-3, flash_window="fit"):
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     init_seed = seed if init_seed is None else init_seed; torch.manual_seed(init_seed); np.random.seed(init_seed)
     t0 = time.time()
