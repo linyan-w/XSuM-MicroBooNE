@@ -27,7 +27,8 @@ MODEL_NAMES = ["dvtx_x", "dvtx_y", "dvtx_z", "logit_nu_score", "log_flashmatch",
 VTX_COLS = [0, 1, 2]
 FLASH_COLS = [5, 6, 7, 8]
 ASINH_COLS = [0, 1, 2]
-EPS = 1e-6
+EPS = 1e-6            # floor for the log columns
+LOGIT_EPS = 1e-6      # how close to 0 or 1 the logit columns may get; the edge values land at +-log((1 - eps) / eps)
 
 
 def design_mask(matched, flash_found) -> np.ndarray:
@@ -40,8 +41,8 @@ def design_mask(matched, flash_found) -> np.ndarray:
     return m
 
 
-def _logit(p):
-    p = np.clip(p, EPS, 1 - EPS)
+def _logit(p, eps=LOGIT_EPS):
+    p = np.clip(p, eps, 1 - eps)
     return np.log(p / (1 - p))
 
 
@@ -50,24 +51,24 @@ def _sigmoid(u):
 
 
 class EventTransform:
-    def __init__(self, clip: float = 8.0):
+    def __init__(self, clip: float = 8.0, logit_eps: float = LOGIT_EPS):
         self.clip = clip
+        self.logit_eps = logit_eps   # the nu score and the flash time; too small and edge values become lone spikes
         self.s0 = np.ones(len(ASINH_COLS))
         self.loc = np.zeros(len(MODEL_NAMES))
         self.scale = np.ones(len(MODEL_NAMES))
 
     # raw <-> unscaled ------------------------------------------------------------------------------------------
-    @staticmethod
-    def _unscaled(y):
+    def _unscaled(self, y):
         y = np.asarray(y, np.float64)
         u = np.empty_like(y)
         u[:, 0:3] = y[:, 0:3]
-        u[:, 3] = _logit(y[:, 3])
+        u[:, 3] = _logit(y[:, 3], self.logit_eps)
         u[:, 4] = np.log(np.clip(y[:, 4], EPS, None))
         u[:, 5] = np.log(np.clip(y[:, 5], EPS, None))
         u[:, 6:8] = y[:, 6:8]
         lo, hi = BEAM_WINDOW_US
-        u[:, 8] = _logit((y[:, 8] - lo) / (hi - lo))
+        u[:, 8] = _logit((y[:, 8] - lo) / (hi - lo), self.logit_eps)
         return np.where(np.isfinite(y), u, np.nan)
 
     @staticmethod
@@ -128,10 +129,10 @@ class EventTransform:
         return y
 
     def state(self):
-        return {"clip": self.clip, "s0": self.s0.tolist(), "loc": self.loc.tolist(), "scale": self.scale.tolist()}
+        return {"clip": self.clip, "logit_eps": self.logit_eps, "s0": self.s0.tolist(), "loc": self.loc.tolist(), "scale": self.scale.tolist()}
 
     @classmethod
     def from_state(cls, s):
-        t = cls(float(s["clip"]))
+        t = cls(float(s["clip"]), float(s.get("logit_eps", 1e-6)))   # checkpoints from before the option: 1e-6
         t.s0, t.loc, t.scale = (np.asarray(s[k], np.float64) for k in ("s0", "loc", "scale"))
         return t
