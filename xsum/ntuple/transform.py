@@ -10,6 +10,12 @@ Each raw column has a kind:
 followed by robust standardisation (median, 1.4826 MAD floored at half the standard deviation) and a clip at +-8, so
 no single outlier gets to drag the scale around.
 
+Quantile columns. Some columns have a shape no fixed transform straightens: the flash time is a box (the beam spill,
+3.6 to 5.2 us, with cliffs at both ends) plus a 2% tail of late flashes out to 20 us. A flow can only blur a cliff. Such
+a column can be made a "quantile" column: its own empirical CDF (QUANTILE_K knots, fitted on training data) followed by
+the inverse normal CDF, so the flow sees a standard normal and the cliffs and the tail are carried by the transform.
+By default only the flash time is one; quantile_cols chooses others ("all" = every continuous column).
+
 Exact values. The NTuples are full of values that are not measurements but bookkeeping: CosmicIP = 9999 when there is
 no cosmic track, a contained fraction of exactly 0 or 1, the MCS fit's 15 GeV cap, an LLR of exactly 0 on a plane that
 was not used, a shower energy of exactly 0. A flow can only land near such a value, never on it, and a classifier spots
@@ -27,6 +33,7 @@ trick from XSuM-MINERvA, carried over.
 from __future__ import annotations
 
 import numpy as np
+from scipy.special import ndtr, ndtri
 
 from .dataset import NT_EVENT_FIELDS, NT_PFP_FIELDS, VTX_COLS, WRONG_VTX_COLS, FLASH_COLS
 
@@ -37,6 +44,9 @@ ATOM_MIN = 0.01      # an exact value holding at least this fraction of a column
 ATOM_REL = 5e-4      # values this close (relative) count as the same atom: the MCS cap arrives as a little ladder,
 ATOM_ABS = 1e-9      # 14.9994, 14.9984, ... 14.9964 GeV, the fit's last few iterations
 MAX_ATOMS = 2
+QUANTILE_K = 1024    # knots of a quantile column's CDF
+QUANTILE_P = 1e-4    # its probabilities are kept inside [P, 1 - P], so the edges land at about +-3.7 sigma
+DEFAULT_QUANTILE_EVENT = ("flash_time",)
 
 EVENT_KINDS = {"dvtx_x": "asinh", "dvtx_y": "asinh", "dvtx_z": "asinh", "vtx_x": "lin", "vtx_y": "lin", "vtx_z": "lin",
                "topological_score": "logit", "nu_flashmatch_score": "log", "flash_pe": "log", "flash_y": "lin",
@@ -109,6 +119,7 @@ class _Columns:
 
     def __init__(self, kind):
         self.kind = kind; self.eps = 1.0; self.s0 = 1.0; self.loc = 0.0; self.scale = 1.0
+        self.knots = None; self.probs = None   # quantile kind
 
     def unscaled(self, x, rng):
         k = self.kind
@@ -120,6 +131,9 @@ class _Columns:
             p = np.clip(x, EPS_LOGIT, 1 - EPS_LOGIT); return np.log(p / (1 - p))
         if k == "asinh":
             return np.arcsinh(x / self.s0)
+        if k == "quantile":
+            p = np.clip(np.interp(x, self.knots, self.probs), QUANTILE_P, 1 - QUANTILE_P)
+            return ndtri(p)
         return np.asarray(x, np.float64)
 
     def raw(self, u):
@@ -132,6 +146,8 @@ class _Columns:
             return 1.0 / (1.0 + np.exp(-np.clip(u, -40, 40)))
         if k == "asinh":
             return np.sinh(u) * self.s0
+        if k == "quantile":
+            return np.interp(ndtr(np.asarray(u, np.float64)), self.probs, self.knots)
         return u
 
     def fit(self, x, rng):
@@ -140,6 +156,14 @@ class _Columns:
             pos = v[v > 0]; self.eps = max(1e-6, 1e-3 * float(np.median(pos))) if len(pos) else 1e-3
         if self.kind == "asinh" and len(v):
             self.s0 = max(1.4826 * float(np.median(np.abs(v - np.median(v)))), 0.1)
+        if self.kind == "quantile":
+            q = np.linspace(0, 1, QUANTILE_K)
+            k = np.quantile(v, q) if len(v) else np.array([0.0, 1.0])
+            # tied knots (a quantised column) share one point at the middle of their probabilities
+            self.knots, inv = np.unique(k, return_inverse=True)
+            self.probs = np.bincount(inv, weights=q[:len(inv)] if len(v) else q[:2]) / np.bincount(inv)
+            if len(self.knots) < 2:
+                self.knots, self.probs = np.array([self.knots[0] - 0.5, self.knots[0] + 0.5]), np.array([0.0, 1.0])
         self.loc, self.scale = _robust(self.unscaled(v, rng))
         return self
 
@@ -151,11 +175,28 @@ class _Columns:
         return self.raw(z * self.scale + self.loc)
 
     def state(self):
-        return [self.kind, self.eps, self.s0, self.loc, self.scale]
+        s = [self.kind, self.eps, self.s0, self.loc, self.scale]
+        return s + [{"knots": self.knots.tolist(), "probs": self.probs.tolist()}] if self.kind == "quantile" else s
 
     @classmethod
     def from_state(cls, s):
-        c = cls(s[0]); c.eps, c.s0, c.loc, c.scale = (float(v) for v in s[1:]); return c
+        c = cls(s[0]); c.eps, c.s0, c.loc, c.scale = (float(v) for v in s[1:5])
+        if len(s) > 5:
+            c.knots, c.probs = np.asarray(s[5]["knots"]), np.asarray(s[5]["probs"])
+        return c
+
+
+def _quantile_set(quantile, kinds):
+    """The column names to make quantile columns: a list of names, "all" (every continuous column) or None."""
+    if quantile in (None, "", "none"):
+        return set()
+    if quantile == "all":
+        return {f for f, k in kinds.items() if k not in ("flag", "count")}
+    names = set(quantile.split(",")) if isinstance(quantile, str) else set(quantile)
+    unknown = names - set(kinds)
+    if unknown:
+        raise ValueError(f"unknown columns for quantile: {sorted(unknown)}")
+    return {f for f in names if kinds[f] not in ("flag", "count")}
 
 
 def design_mask(matched, flash_found) -> np.ndarray:
@@ -177,8 +218,9 @@ class NtEventTransform:
     vtx_cols, wrong_cols, flash_cols = VTX_COLS, WRONG_VTX_COLS, FLASH_COLS
     clip = CLIP
 
-    def __init__(self):
-        self.cols = [_Columns(EVENT_KINDS[f]) for f in NT_EVENT_FIELDS]
+    def __init__(self, quantile=DEFAULT_QUANTILE_EVENT):
+        q = _quantile_set(quantile, EVENT_KINDS)
+        self.cols = [_Columns("quantile" if f in q else EVENT_KINDS[f]) for f in NT_EVENT_FIELDS]
         self.atoms = []   # (column, value, tolerance)
 
     @property
@@ -244,8 +286,9 @@ class NtEventTransform:
 class NtPfpTransform:
     """The 59 raw PFParticle columns <-> model space (dim depends on which columns earn a validity flag or atoms at fit)."""
 
-    def __init__(self):
+    def __init__(self, quantile=None):
         self.cols = {}; self.valid_flag = []; self.layout = []; self.atoms = {}   # column -> [(value, tolerance)]
+        self.quantile = _quantile_set(quantile, PFP_KINDS)
 
     def _build_layout(self):
         self.layout = []   # (raw column, role) per model column; role "value", "valid" or ("atom", k)
@@ -281,7 +324,7 @@ class NtPfpTransform:
             found = find_atoms(P[inblock, j], k)
             if found:
                 self.atoms[j] = found
-            self.cols[j] = _Columns(k)
+            self.cols[j] = _Columns("quantile" if f in self.quantile else k)
             if k != "flag":
                 v = P[inblock, j]
                 self.cols[j].fit(np.where(self._at_any(j, v), np.nan, v), rng)   # the continuous part only

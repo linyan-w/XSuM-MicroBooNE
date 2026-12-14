@@ -14,6 +14,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from xsum.ntuple.train import evaluate, train_event, train_pfp  # noqa: E402
+from xsum.ntuple.transform import DEFAULT_QUANTILE_EVENT  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("out_dir"); ap.add_argument("--stems", nargs="+", required=True)
@@ -27,6 +28,9 @@ ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--no-pool", action="store_true", help="generate cosmic-dominated slices with the flows instead of drawing them from the real pool")
 ap.add_argument("--holdout-interaction", type=int, nargs="*", default=None,
                 help="GENIE interaction codes kept out of training and validation (10 = MEC): the generalisation test")
+ap.add_argument("--quantile-event", default=",".join(DEFAULT_QUANTILE_EVENT),
+                help="event columns given a quantile (empirical CDF) transform: names, comma-separated, 'all' or 'none'")
+ap.add_argument("--quantile-pfp", default="none", help="the same for PFParticle columns (default none)")
 ap.add_argument("--eval-interaction", type=int, nargs="*", default=None,
                 help="evaluate on events of these interaction codes only (writes eval_int<codes>/)")
 a = ap.parse_args()
@@ -35,10 +39,10 @@ ev, pf = out / "event" / "model.pt", out / "pfp" / "model.pt"
 if not ev.exists():
     train_event(a.stems, out / "event", a.epochs_event, a.bs, seed=a.seed, device=a.device, d_model=a.d_model, n_layers=a.n_layers,
                 flow_hidden=a.flow_hidden, flow_layers=a.flow_layers, workers=a.workers, n_events=a.n_events,
-                holdout=a.holdout_interaction)
+                holdout=a.holdout_interaction, quantile=a.quantile_event)
 if not pf.exists():
     train_pfp(a.stems, out / "pfp", ev, a.epochs_pfp, a.bs, seed=a.seed, device=a.device, pfp_layers=a.pfp_layers, workers=a.workers,
-              n_events=a.n_events)
+              n_events=a.n_events, quantile=a.quantile_pfp)
 ev_dir = out / ("eval" + ("_int" + "_".join(map(str, a.eval_interaction)) if a.eval_interaction else ""))
 M = evaluate(pf, a.stems, ev_dir, a.device, a.steps, a.seed, a.eval_split, a.bs, a.n_events, pool=not a.no_pool,
              interaction=a.eval_interaction)

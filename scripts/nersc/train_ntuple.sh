@@ -7,6 +7,7 @@
 #   SEED=1 OUT=reports/nt_s1 sbatch -A <project>_g scripts/nersc/train_ntuple.sh             # an ensemble member
 #   HOLDOUT=10 OUT=reports/nt_hold_mec sbatch -A <project>_g scripts/nersc/train_ntuple.sh   # trained without MEC
 #   EVAL_INT=10 OUT=reports/nt sbatch -A <project>_g scripts/nersc/train_ntuple.sh           # evaluate on MEC events only
+#   Q_EVENT=all Q_PFP=all OUT=reports/nt_q sbatch -A <project>_g scripts/nersc/train_ntuple.sh  # quantile transforms everywhere
 # Finished stages are skipped, so if the wall clock runs out, resubmit the same line and it carries on from there;
 # with both models present the job only evaluates.
 #SBATCH -C gpu
@@ -25,6 +26,8 @@ EXTRA="--seed ${SEED:-0}"
 [ -n "${N_EVENTS:-}" ] && EXTRA="$EXTRA --n-events $N_EVENTS"
 [ -n "${HOLDOUT:-}" ] && EXTRA="$EXTRA --holdout-interaction $HOLDOUT"
 [ -n "${EVAL_INT:-}" ] && EXTRA="$EXTRA --eval-interaction $EVAL_INT"
+[ -n "${Q_EVENT:-}" ] && EXTRA="$EXTRA --quantile-event $Q_EVENT"
+[ -n "${Q_PFP:-}" ] && EXTRA="$EXTRA --quantile-pfp $Q_PFP"
 python -c "import torch; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
 python -u scripts/train/train_ntuple.py "$OUT" --stems $STEMS --device cuda $EXTRA
 echo "done: $OUT"

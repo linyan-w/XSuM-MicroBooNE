@@ -22,7 +22,7 @@ from ..train.pfp_stage import make_loaders
 from .cutflow import CUTS, efficiency_purity, numu_cc_signal
 from .dataset import NTupleDataset, NT_EVENT_FIELDS, NT_PFP_FIELDS
 from .generate import analysis_vars, generate, real_events, truth_vars
-from .transform import NtEventTransform, NtPfpTransform, PFP_KINDS, design_mask
+from .transform import DEFAULT_QUANTILE_EVENT, NtEventTransform, NtPfpTransform, PFP_KINDS, design_mask
 
 FLAG_NAMES = ["slice", "matched", "nue", "flash"]
 
@@ -58,13 +58,14 @@ def _loop(model, ld, opt, sched, epochs, device, t0, save, select=lambda va: sum
 
 
 def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda", d_model=128, n_layers=4,
-                flow_hidden=512, flow_layers=4, workers=2, bucket=True, n_events=None, holdout=None):
+                flow_hidden=512, flow_layers=4, workers=2, bucket=True, n_events=None, holdout=None,
+                quantile=DEFAULT_QUANTILE_EVENT):
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed); np.random.seed(seed); t0 = time.time()
     ds = NTupleDataset(stems, n_events=n_events)
     apply_holdout(ds, holdout)
     ok = (ds.split == 0) & ds.has_slice
-    tf = NtEventTransform().fit(np.where(design_mask(ds.matched[ok], ds.flash_found[ok]) > 0, ds.event[ok], np.nan), seed)
+    tf = NtEventTransform(quantile).fit(np.where(design_mask(ds.matched[ok], ds.flash_found[ok]) > 0, ds.event[ok], np.nan), seed)
     idx, tds, ld = make_loaders(ds, tf, None, bs, seed, workers, bucket)
     print(ds.summary(), flush=True)
     print("event atoms (exact values with their own flag): "
@@ -72,6 +73,7 @@ def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda
     c = {"layout": "ntuple", "d_model": d_model, "n_layers": n_layers, "flow_hidden": flow_hidden, "flow_layers": flow_layers,
          "n_classes": N_CLASSES, "active_only": False, "n_events": n_events, "seed": seed,
          "holdout": sorted(int(h) for h in holdout) if holdout else None,
+         "quantile_event": sorted(NT_EVENT_FIELDS[j] for j, cl in enumerate(tf.cols) if cl.kind == "quantile"),
          "stems": [stems] if isinstance(stems, str) else list(stems)}
     model = _build(c, tf).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -84,7 +86,7 @@ def train_event(stems, out_dir, epochs=30, bs=512, lr=3e-4, seed=0, device="cuda
 
 
 def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, device="cuda", pfp_layers=3, workers=2,
-              bucket=True, only_pfp=True, n_events=None):
+              bucket=True, only_pfp=True, n_events=None, quantile=None):
     out = pathlib.Path(out_dir); out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed); np.random.seed(seed); t0 = time.time()
     ck = torch.load(init_from, map_location=device, weights_only=False); c = dict(ck["config"], pfp_layers=pfp_layers)
@@ -92,7 +94,8 @@ def train_pfp(stems, out_dir, init_from, epochs=120, bs=512, lr=2e-4, seed=0, de
     apply_holdout(ds, c.get("holdout"))
     tf = NtEventTransform.from_state(ck["transform"])
     rows = ds.pfp_mask & ((ds.split == 0) & ds.has_slice)[:, None]
-    ptf = NtPfpTransform().fit(ds.pfp[rows], seed)
+    ptf = NtPfpTransform(quantile).fit(ds.pfp[rows], seed)
+    c["quantile_pfp"] = sorted(ptf.quantile)
     idx, tds, ld = make_loaders(ds, tf, ptf, bs, seed, workers, bucket)
     model = _build(c, tf, ptf.dim).to(device)
     missing, unexpected = model.load_state_dict(ck["model"], strict=False)
