@@ -33,7 +33,8 @@ class TorchEvents(Dataset):
         self.flags = np.stack([has, ds.matched[idx], ds.is_nue_slice[idx], ds.flash_found[idx]], 1).astype(np.float32)
         self.npfp = np.clip(ds.n_pfp[idx] - 1, 0, N_PFP_MAX - 1).astype(np.int64)
         x, m = tf.forward(ds.event[idx])
-        dm = m * design_mask(ds.matched[idx], ds.flash_found[idx]) * has[:, None]
+        dmask_fn = getattr(tf, "design_mask", design_mask)   # the NTuple transform brings its own layout
+        dm = m * dmask_fn(ds.matched[idx], ds.flash_found[idx]) * has[:, None]
         self.x = np.where(dm > 0, x, 0.0).astype(np.float32)
         self.dmask = dm.astype(np.float32)
         self.ptf = ptf
@@ -41,7 +42,7 @@ class TorchEvents(Dataset):
             rng = np.random.default_rng(seed)
             pm = ds.pfp_mask[idx]
             self.pmask = pm
-            self.pfp = np.zeros((len(idx), N_PFP_MAX, PFP_DIM), np.float32)
+            self.pfp = np.zeros((len(idx), N_PFP_MAX, getattr(ptf, "dim", PFP_DIM)), np.float32)
             if pm.any():
                 self.pfp[pm] = ptf.forward(ds.pfp[idx][pm], rng)
 

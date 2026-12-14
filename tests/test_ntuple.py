@@ -1,0 +1,103 @@
+"""NTupleDataset checked against the raw NTuple values, field by field. Needs a converted sample, which is
+collaboration data and never committed: point XSUM_NTUPLE_SAMPLE at its stem (STEM.ntuple.parquet), e.g. the first 2,000 events of a PeLEE file:
+    python scripts/curate/slim_ntuple.py data/ntuple/sample file.root   (or ak.to_parquet of tree.arrays(entry_stop=2000))
+"""
+import os
+import pathlib
+
+import awkward as ak
+import numpy as np
+import pytest
+
+from xsum.ntuple.dataset import (NTupleDataset, NT_EVENT_FIELDS, NT_PFP_FIELDS, N_PFP_MAX, NT_PFP_COLUMNS, clean,
+                                 FLASH_COLS)
+
+STEM = os.environ.get("XSUM_NTUPLE_SAMPLE", "data/ntuple/sample")
+pytestmark = pytest.mark.skipif(not pathlib.Path(STEM + ".ntuple.parquet").exists(), reason="no NTuple sample")
+
+
+@pytest.fixture(scope="module")
+def both():
+    return NTupleDataset(STEM, n_max=32), ak.from_parquet(STEM + ".ntuple.parquet")
+
+
+def test_events_and_ids(both):
+    ds, a = both
+    assert len(ds) == len(a)
+    assert np.array_equal(ds.event_id[:, 0], ak.to_numpy(a.run)) and np.array_equal(ds.event_id[:, 2], ak.to_numpy(a.evt))
+    key = ds.event_id[:, 0] * 10**6 + ds.event_id[:, 1]
+    for k in np.unique(key):
+        assert len(np.unique(ds.split[key == k])) == 1
+
+
+def test_input_set(both):
+    ds, a = both
+    pdg = a.mc_pdg
+    n_vis = ak.to_numpy(ak.sum((abs(pdg) != 12) & (abs(pdg) != 14) & (abs(pdg) != 16), axis=1))
+    assert np.array_equal(ds.n_prim, n_vis)
+    assert np.array_equal(ds.mask.sum(1), np.minimum(n_vis, 32))
+    m = ds.mask
+    assert (ds.feat[..., 0][m] >= 0).all()
+    assert np.allclose(np.linalg.norm(ds.feat[..., 1:][m], axis=-1)[ds.feat[..., 0][m] > 1e-4], 1, atol=1e-3)
+    assert (ds.cls[~m] == 0).all() and (ds.cls[m] > 0).all()
+    # the highest-energy token of one event, recomputed by hand from the raw arrays, no shortcuts
+    i = int(np.argmax(ds.n_prim > 1))
+    E, px, py, pz = (np.asarray(a[k][i]) for k in ("mc_E", "mc_px", "mc_py", "mc_pz"))
+    vis = ~np.isin(np.abs(np.asarray(a.mc_pdg[i])), [12, 14, 16])
+    ke = (E - np.sqrt(np.maximum(E**2 - px**2 - py**2 - pz**2, 0)))[vis]
+    assert np.isclose(ds.feat[i, 0, 0], ke.max(), rtol=1e-5)
+    # numu CC: a muon among the tokens
+    cc = ds.is_cc & (ds.nu_pdg == 14)
+    assert ((ds.cls == 1) & m).any(1)[cc].mean() > 0.99
+
+
+def test_flags(both):
+    ds, a = both
+    assert np.array_equal(ds.has_slice, ak.to_numpy(a.nslice) == 1)
+    for f in (ds.matched, ds.is_nue_slice, ds.flash_found):
+        assert not (f & ~ds.has_slice).any()
+    assert np.array_equal(ds.is_nue_slice, ds.has_slice & (ak.to_numpy(a.slpdg) == 12))
+
+
+def test_event_vector(both):
+    ds, a = both
+    ev = ds.event; s = ds.has_slice
+    assert np.isnan(ev[~s]).all()
+    m = ds.matched
+    assert np.isfinite(ev[m][:, :3]).all() and np.isnan(ev[m][:, 3:6]).all()
+    assert np.isfinite(ev[s & ~m][:, 3:6]).all() and np.isnan(ev[s & ~m][:, :3]).all()
+    assert np.isfinite(ev[s][:, 6]).all() and ((ev[s, 6] >= 0) & (ev[s, 6] <= 1)).all()
+    assert np.isnan(ev[s & ~ds.flash_found][:, FLASH_COLS]).all()
+    i = int(np.argmax(m))
+    for j, c in enumerate("xyz"):
+        assert np.isclose(ev[i, j], float(a[f"reco_nu_vtx_sce_{c}"][i]) - float(a[f"true_nu_vtx_{c}"][i]), atol=1e-3)
+    assert not (np.abs(np.nan_to_num(ev)) > 1e29).any()
+    assert np.nanmedian(np.linalg.norm(ev[ds.matched, :3], axis=1)) < 3.0   # cm: a neutrino slice's vertex is close
+
+
+def test_pfparticles(both):
+    ds, a = both
+    s = ds.has_slice
+    assert np.array_equal(ds.pfp_mask.sum(1)[s], np.minimum(ds.n_pfp[s], N_PFP_MAX))
+    assert not ds.pfp_mask[~s].any()
+    P = ds.pfp
+    assert not (np.abs(np.nan_to_num(P)) > 1e29).any()   # every missing-value marker became NaN
+    gen = P[..., NT_PFP_FIELDS.index("generation")]
+    g = np.where(ds.pfp_mask, gen, np.inf)
+    assert (np.diff(g, axis=1)[ds.pfp_mask[:, 1:]] >= 0).all()   # primaries first
+    # one event, field by field, against the raw branches in the same order
+    i = int(np.argmax(s & (ds.n_pfp >= 2) & (ds.n_pfp <= N_PFP_MAX)))
+    key = np.asarray(a.pfp_generation_v[i], np.int64) * 100000 - np.asarray(a.pfnhits[i], np.int64)
+    o = np.argsort(key, kind="stable")
+    vr = np.array([float(a[f"reco_nu_vtx_sce_{c}"][i]) for c in "xyz"])
+    for f, b in NT_PFP_COLUMNS:
+        if b is None or f == "pfpdg_track":
+            continue
+        raw = clean(np.asarray(a[b][i], np.float64))[o]
+        if f.endswith(("dx", "dy", "dz")):
+            raw = raw - vr["xyz".index(f[-1])]
+        got = P[i, :len(o), NT_PFP_FIELDS.index(f)]
+        both_ok = np.isfinite(raw) & np.isfinite(got)
+        assert np.allclose(got[both_ok], raw[both_ok], rtol=1e-5, atol=1e-4), f
+    assert np.array_equal(P[..., NT_PFP_FIELDS.index("has_trk_fit")][ds.pfp_mask] > 0,
+                          np.isfinite(P[..., NT_PFP_FIELDS.index("trk_len")][ds.pfp_mask]))

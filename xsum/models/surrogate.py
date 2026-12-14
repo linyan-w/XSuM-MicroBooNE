@@ -20,17 +20,25 @@ EVENT_DIM = 9
 
 
 class Surrogate(nn.Module):
-    def __init__(self, d_model=128, n_heads=4, n_layers=4, flow_hidden=512, flow_layers=4, n_classes=15, pfp=False, pfp_layers=3):
+    def __init__(self, d_model=128, n_heads=4, n_layers=4, flow_hidden=512, flow_layers=4, n_classes=15, pfp=False, pfp_layers=3,
+                 event_dim=EVENT_DIM, pfp_dim=PFP_DIM, vtx_cols=None, flash_cols=None, wrong_vtx_cols=None):
+        """event_dim, pfp_dim and the column groups default to the open-sample (HDF5) layout, so existing code runs as
+        before; the NTuple layout passes its own (xsum.ntuple), with wrong_vtx_cols the columns that exist only for a
+        slice that is not matched."""
         super().__init__()
         self.pfp = pfp
+        self.event_dim, self.pfp_dim = event_dim, pfp_dim
+        self.vtx_cols = list(VTX_COLS if vtx_cols is None else vtx_cols)
+        self.flash_cols = list(FLASH_COLS if flash_cols is None else flash_cols)
+        self.wrong_vtx_cols = list(wrong_vtx_cols or [])
         self.enc = SetEncoder(d_model, n_heads, n_layers, n_classes=n_classes)
         self.flags = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, N_FLAGS))
         self.flag_emb = nn.Linear(N_COND_FLAGS, 32)
         self.card = nn.Sequential(nn.Linear(d_model + 32, d_model), nn.SiLU(), nn.Linear(d_model, N_PFP_CLASSES))
         self.n_emb = nn.Embedding(N_PFP_CLASSES, 32)
-        self.flow = FlowMatcher(EVENT_DIM, d_model + 64, flow_hidden, flow_layers)
+        self.flow = FlowMatcher(event_dim, d_model + 64, flow_hidden, flow_layers)
         if pfp:   # conditioned on the flow conditioning and the event vector; cross-attends to [global token, primaries]
-            self.pfpflow = ProngFlow(PFP_DIM, d_model, d_model + 64 + EVENT_DIM, pfp_layers)
+            self.pfpflow = ProngFlow(pfp_dim, d_model, d_model + 64 + event_dim, pfp_layers)
 
     @staticmethod
     def tokens(z, h, mask):
@@ -41,11 +49,13 @@ class Surrogate(nn.Module):
         z, h = self.enc(b["cls"], b["feat"], b["mask"], b["ctx"])
         return (z, h) if return_tokens else z
 
-    @staticmethod
-    def dim_mask(flags):
-        """[n, 9]: the vertex residual exists only for a matched slice, the flash columns only with a flash."""
-        m = torch.ones(len(flags), EVENT_DIM, device=flags.device)
-        m[:, VTX_COLS] = flags[:, 0:1]; m[:, FLASH_COLS] = flags[:, 2:3]
+    def dim_mask(self, flags):
+        """[n, event_dim]: the vertex residual exists only for a matched slice (and, in the NTuple layout, the absolute
+        vertex only for a slice that is not), the flash columns only with a flash."""
+        m = torch.ones(len(flags), self.event_dim, device=flags.device)
+        m[:, self.vtx_cols] = flags[:, 0:1]; m[:, self.flash_cols] = flags[:, 2:3]
+        if self.wrong_vtx_cols:
+            m[:, self.wrong_vtx_cols] = 1 - flags[:, 0:1]
         return m
 
     def flow_cond(self, z, cflags, npfp):

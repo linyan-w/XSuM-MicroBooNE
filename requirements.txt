@@ -4,6 +4,7 @@ h5py>=3.10
 fsspec>=2024.6
 aiohttp>=3.9
 awkward>=2.8,<3
+uproot>=5.3            # PeLEE NTuples (scripts/curate/slim_ntuple.py)
 pyarrow>=17
 pandas>=2.0
 torch>=2.8,<2.9
