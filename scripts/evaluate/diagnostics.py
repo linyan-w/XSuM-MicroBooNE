@@ -4,14 +4,15 @@ printed summary, so that v3, v4a, v4 (and what follows) are measured on the same
 
     python scripts/evaluate/diagnostics.py reports/nt_v4a/pfp/model.pt --stems data/ntuple/run1 --split test --out reports/diag/nt_v4a
 
-  A  reconstruction consistency   per-row PFParticle closure with the rules (xsum/ntuple/rules.py) off and on, with an
-                                  event-grouped split, and with the derived columns blanked; rule violations before and
-                                  after; what enforcing the PID rule does to the per-plane log-likelihoods
+  A  reconstruction consistency   per-row PFParticle closure with the rules (xsum/ntuple/rules.py) off, on, on without
+                                  the PID rule, and on with the PID rule run either way (score from the planes, or the
+                                  planes shifted to the score); with the derived columns blanked; rule violations; what
+                                  each direction of the PID rule does to the planes and to the score
   B  geometry and response        short tracks, vertices and starts outside the active volume, end-point distance to the
                                   wall, muon-candidate containment vs true momentum and angle, track length vs true p
   C  joint summary closure        the summary closure (xsum/ntuple/closure.py) taken apart: held-out permutation
                                   importance, leave-one-out and grouped ablations, correlation matrices and their
-                                  difference, closure by multiplicity / containment / true topology, 2D residual maps
+                                  difference, closure by true topology and true muon kinematics, 2D residual maps
   D  event level                  flash time and vertex residuals: single and conditional AUCs, matched vs unmatched
                                   slices, vertex residual vs distance of the true vertex to the active-volume boundary
 
@@ -66,6 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model"); ap.add_argument("--stems", nargs="+", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--split", default="test"); ap.add_argument("--n", type=int, default=None)
+    ap.add_argument("--pid-from", default="planes", choices=["planes", "score"], help="PID rule used for B-D")
     ap.add_argument("--device", default="cuda"); ap.add_argument("--steps", type=int, default=64); ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(); out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True); D = {"model": a.model}
 
@@ -85,44 +87,50 @@ def main():
         e = np.broadcast_to(np.arange(n)[:, None], E["pmask"].shape)[E["pmask"]]
         v = np.broadcast_to(E["vtx"][:, None, :], E["pmask"].shape + (3,))[E["pmask"]]
         return E["P"][E["pmask"]], e, v
-    pr, er, vr = rows(R); praw, ef, vf = rows(G); pon = enforce_pfp_rules(praw)
+    pr, er, vr = rows(R); praw, ef, vf = rows(G)
+    pon = enforce_pfp_rules(praw, a.pid_from)
+    pscore = enforce_pfp_rules(praw, "score"); pplanes = enforce_pfp_rules(praw, "planes")
+    pnopid = enforce_pfp_rules(praw, only=[r for r in RULE_NAMES if "llr_pid_score =" not in r])
 
     def mspace(P, v, s):
         x = ptf.forward(P, np.random.default_rng(s), v) if geom else ptf.forward(P, np.random.default_rng(s))
         return x[:, ptf.cont_cols]
     xr = mspace(pr, vr, a.seed)
-    xoff, xon = mspace(praw, vf, a.seed + 1), mspace(pon, vf, a.seed + 1)
+    xoff = mspace(praw, vf, a.seed + 1)
 
     def blank(P):
         P = P.copy()
         for f in DERIVED:
             j = F.index(f); P[:, j] = np.where(np.isfinite(P[:, j]), 1.0, np.nan)
         return P
-    A = {"broken_full_sim": broken(pr), "broken_surrogate_raw": broken(praw), "broken_surrogate_rules": broken(pon),
-         "pfp_closure_random_rows_rules_off": _auc(xr, xoff, a.seed), "pfp_closure_random_rows_rules_on": _auc(xr, xon, a.seed),
-         "pfp_closure_by_event_rules_off": grouped_auc(xr, er, xoff, ef, train_ev, a.seed),
-         "pfp_closure_by_event_rules_on": grouped_auc(xr, er, xon, ef, train_ev, a.seed),
-         "pfp_closure_by_event_rules_on_derived_blanked": grouped_auc(mspace(blank(pr), vr, a.seed), er,
-                                                                      mspace(blank(pon), vf, a.seed + 1), ef, train_ev, a.seed)}
-    # what enforcing the PID rule does to the planes: single-column AUC vs full sim, before and after, and near saturation
+    var = {"rules off": praw, "rules on, PID score from planes": pplanes, "rules on, planes shifted to score": pscore,
+           "rules on except the PID rule": pnopid}
+    A = {"pid_from": a.pid_from, "broken_full_sim": broken(pr), "broken_surrogate_raw": broken(praw), "broken_surrogate_rules": broken(pon),
+         "pfp_closure_random_rows": {}, "pfp_closure_by_event": {}}
+    for k, P in var.items():
+        x = xoff if P is praw else mspace(P, vf, a.seed + 1)
+        A["pfp_closure_random_rows"][k] = _auc(xr, x, a.seed)
+        A["pfp_closure_by_event"][k] = grouped_auc(xr, er, x, ef, train_ev, a.seed)
+    A["pfp_closure_by_event_rules_on_derived_blanked"] = grouped_auc(mspace(blank(pr), vr, a.seed), er,
+                                                                     mspace(blank(pon), vf, a.seed + 1), ef, train_ev, a.seed)
+    # what each direction of the PID rule does: the planes (shifted when the score is kept) and the score (recomputed when
+    # the planes are kept), single-column AUC against full sim, and the size of the shift near saturation
     sc = praw[:, F.index("trk_llr_pid_score")]; sat = np.abs(sc) > 0.95
-    A["pid_planes"] = {}
-    for f in ("trk_llr_pid_u", "trk_llr_pid_v", "trk_llr_pid_y"):
-        j = F.index(f); okr, ok = np.isfinite(pr[:, j]), np.isfinite(praw[:, j])
-        A["pid_planes"][f] = {"auc_raw": _auc(pr[okr, j:j + 1], praw[ok, j:j + 1], a.seed, 100),
-                              "auc_rules": _auc(pr[okr, j:j + 1], pon[ok, j:j + 1], a.seed, 100),
-                              "median_shift_all": float(np.nanmedian(np.abs(pon[:, j] - praw[:, j]))),
-                              "median_shift_saturated": float(np.nanmedian(np.abs(pon[sat, j] - praw[sat, j]))) if sat.any() else None}
+    A["pid_columns"] = {}
+    for f in ("trk_llr_pid_u", "trk_llr_pid_v", "trk_llr_pid_y", "trk_llr_pid_score"):
+        j = F.index(f); okr = np.isfinite(pr[:, j]); one = lambda P: _auc(pr[okr, j:j + 1], P[np.isfinite(P[:, j]), j:j + 1], a.seed, 100)
+        A["pid_columns"][f] = {"auc_raw": one(praw), "auc_score_kept": one(pscore), "auc_from_planes": one(pplanes),
+                               "median_shift_saturated_score_kept": float(np.nanmedian(np.abs(pscore[sat, j] - praw[sat, j]))) if sat.any() else None}
     A["fraction_saturated_pid"] = float(np.mean(sat[np.isfinite(sc)]))
     D["A"] = A
-    print("A  per-row PFParticle closure        random rows   by event")
-    print(f"   rules off                          {A['pfp_closure_random_rows_rules_off']:.3f}        {A['pfp_closure_by_event_rules_off']:.3f}")
-    print(f"   rules on                           {A['pfp_closure_random_rows_rules_on']:.3f}        {A['pfp_closure_by_event_rules_on']:.3f}")
-    print(f"   rules on, derived columns blanked                {A['pfp_closure_by_event_rules_on_derived_blanked']:.3f}")
+    print(f"A  per-row PFParticle closure                 random rows   by event   (downstream: PID {a.pid_from})")
+    for k in var:
+        print(f"   {k:42s} {A['pfp_closure_random_rows'][k]:.3f}        {A['pfp_closure_by_event'][k]:.3f}")
+    print(f"   rules on ({a.pid_from}), derived columns blanked             {A['pfp_closure_by_event_rules_on_derived_blanked']:.3f}")
     print("   rules broken (full sim / raw / enforced): " + "; ".join(
         f"{k} {A['broken_full_sim'][k]:.3f}/{A['broken_surrogate_raw'][k]:.3f}/{A['broken_surrogate_rules'][k]:.3f}" for k in RULE_NAMES))
-    print("   PID planes, single AUC raw -> rules: " + ", ".join(
-        f"{k[-1]} {v['auc_raw']:.3f}->{v['auc_rules']:.3f}" for k, v in A["pid_planes"].items())
+    print("   PID columns, single AUC raw / score kept / from planes: " + ", ".join(
+        f"{k.replace('trk_llr_pid_', '')} {v['auc_raw']:.3f}/{v['auc_score_kept']:.3f}/{v['auc_from_planes']:.3f}" for k, v in A["pid_columns"].items())
           + f"  ({A['fraction_saturated_pid']:.3f} of scores |s| > 0.95)")
 
     # everything below uses the rule-enforced surrogate rows
@@ -185,11 +193,18 @@ def main():
     C["only_group"] = {g: grouped_auc(Sr[:, [SUMMARY_NAMES.index(x) for x in v]], ev, Sf[:, [SUMMARY_NAMES.index(x) for x in v]], ev, tr_ev, a.seed)
                        for g, v in GROUPS.items()}
     # closure by category (summary only, within each category, split by event)
-    cats = {"n_track (full sim)": np.clip(Sr[:, 1], 0, 3).astype(int), "lead track exits (full sim)": (Sr[:, 3] > 0).astype(int),
-            "true protons": np.clip((ds.cls[idx[sel]] == 6).sum(1), 0, 2), "true charged pions": np.clip(np.isin(ds.cls[idx[sel]], (8, 9)).sum(1), 0, 1)}
+    # categories from the truth only, which both sides share (a full-sim label such as its n_track would separate the
+    # surrogate events that land in another category by that alone)
+    tp, tc = T["true_mu_p"][sel], T["true_mu_cos"][sel]
+    cats = {"true charged (visible)": np.clip(T["n_charged"][sel], 0, 3).astype(int),
+            "true protons": np.clip((ds.cls[idx[sel]] == 6).sum(1), 0, 2), "true charged pions": np.clip(np.isin(ds.cls[idx[sel]], (8, 9)).sum(1), 0, 1),
+            "true muon p (GeV/c)": np.digitize(np.nan_to_num(tp, nan=-1), [0, 0.3, 0.6, 1.0]),
+            "true muon cos": np.digitize(np.nan_to_num(tc, nan=-2), [-1, 0, 0.5, 0.85])}
+    names = {"true charged (visible)": ["0", "1", "2", "3+"], "true protons": ["0", "1", "2+"], "true charged pions": ["0", "1+"],
+             "true muon p (GeV/c)": ["no mu", "<0.3", "0.3-0.6", "0.6-1", ">1"], "true muon cos": ["no mu", "<0", "0-0.5", "0.5-0.85", ">0.85"]}
     C["by_category"] = {}
     for cname, lab in cats.items():
-        C["by_category"][cname] = {int(k): {"n": int((lab == k).sum()), "auc": grouped_auc(Sr[lab == k], ev[lab == k], Sf[lab == k], ev[lab == k], tr_ev, a.seed)}
+        C["by_category"][cname] = {names[cname][int(k)]: {"n": int((lab == k).sum()), "auc": grouped_auc(Sr[lab == k], ev[lab == k], Sf[lab == k], ev[lab == k], tr_ev, a.seed)}
                                    for k in np.unique(lab)}
     cr, cf = np.corrcoef(Sr.T), np.corrcoef(Sf.T); C["corr_diff_max"] = float(np.nanmax(np.abs(cf - cr)))
     iu = np.triu_indices(len(SUMMARY_NAMES), 1); top = np.argsort(-np.abs((cf - cr)[iu]))[:6]

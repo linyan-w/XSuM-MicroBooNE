@@ -10,9 +10,10 @@ classifier (or an analysis cut that combines the columns) notices. The rules, al
                         (searchingfornues TrackAnalysis_tool.cc; the constant is theirs)
   shr_llr_pid_score   in (-1, 1)
 
-enforce_pfp_rules applies them to decoded rows. For the PID pair, pid_from="score" keeps the generated score (the
-analysis variable, with its own quantile transform) and shifts the per-plane values to sum to it; pid_from="planes"
-recomputes the score from the planes instead.
+enforce_pfp_rules applies them to decoded rows. For the PID pair, pid_from="planes" (the default) recomputes the score
+from the planes, as the reconstruction does; pid_from="score" keeps the generated score and shifts the per-plane values
+to sum to it. The second looked tempting (the score is the analysis variable) but the diagnostics say no: shifting the
+planes makes every plane less realistic on v3, v4a and v4 alike, and the per-row closure worse.
 """
 from __future__ import annotations
 
@@ -50,7 +51,7 @@ def broken(P):
     return out
 
 
-def enforce_pfp_rules(P, pid_from="score", only=None):
+def enforce_pfp_rules(P, pid_from="planes", only=None):
     """A copy of the rows [n, 59] (raw units) with the rules applied; only: a subset of RULE_NAMES (default all)."""
     P = np.array(P, np.float64); use = set(RULE_NAMES if only is None else only)
     with np.errstate(invalid="ignore", divide="ignore"):

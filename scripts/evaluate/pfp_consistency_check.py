@@ -57,5 +57,6 @@ for k in RULE_NAMES:
 print(f"\nper-row PFParticle closure: as generated {auc(pf):.3f}")
 for k in RULE_NAMES:
     print(f"  with '{k}' forced: {auc(enforce_pfp_rules(pf, only=[k])):.3f}")
+print(f"  with all forced (PID score from the planes): {auc(enforce_pfp_rules(pf, 'planes')):.3f}")
 print(f"  with all forced (PID score kept, planes shifted): {auc(enforce_pfp_rules(pf, 'score')):.3f}")
 print(f"  with all forced (PID score from the planes):      {auc(enforce_pfp_rules(pf, 'planes')):.3f}")
