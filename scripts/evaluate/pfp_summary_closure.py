@@ -25,6 +25,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("model"); ap.add_argument("--stems", nargs="+", required=True)
 ap.add_argument("--split", default="test"); ap.add_argument("--n", type=int, default=None, help="first n events of the split")
 ap.add_argument("--null", type=int, default=0, help="label-swapped refits for the noise floor")
+ap.add_argument("--no-rules", action="store_true", help="leave the generated PFParticle rows as the flow drew them");
 ap.add_argument("--all-slices", action="store_true"); ap.add_argument("--out", default=None, help="write the result as JSON")
 ap.add_argument("--device", default="cuda"); ap.add_argument("--steps", type=int, default=64); ap.add_argument("--seed", type=int, default=0)
 a = ap.parse_args()
@@ -32,9 +33,11 @@ a = ap.parse_args()
 model, tf, ptf, c = load_model(a.model, device=a.device)
 ds = NTupleDataset(a.stems, n_events=c.get("n_events")); apply_holdout(ds, c.get("holdout"))
 idx = eval_rows(ds, a.split)[: a.n]
-G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, 512, a.seed, c.get("tok_physics", False)), a.steps, a.device, a.seed)
+G = generate(model, tf, ptf, ds, idx, eval_loader(ds, idx, tf, ptf, 512, a.seed, c.get("tok_physics", False)), a.steps, a.device, a.seed,
+             rules=not a.no_rules)
 M = closure_from_generated(ds, idx, real_events(ds, idx), G, a.seed, a.null, matched_only=not a.all_slices)
-print(f"{a.model}: {M['n_events']} events ({'all' if a.all_slices else 'neutrino-matched'} slices, {a.split} split)")
+print(f"{a.model}: {M['n_events']} events ({'all' if a.all_slices else 'neutrino-matched'} slices, {a.split} split, "
+      f"rules {'off' if a.no_rules else 'on'})")
 for k in ("summary_only", "truth_plus_summary", "truth_plus_vertex"):
     print(f"  {k:20s} {M.get(k, float('nan')):.3f}")
 if "null_summary_only" in M:

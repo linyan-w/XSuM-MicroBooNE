@@ -16,6 +16,7 @@ from ..train.event_stage import to_dev
 from .cutflow import (MUON_LENGTH_CUT, MUON_PID_CUT, MUON_TRACK_SCORE_CUT, MUON_VTX_DISTANCE_CUT, PCV, inside,
                       numu_cc_cuts)
 from .dataset import NT_EVENT_FIELDS, NT_PFP_FIELDS as F
+from .rules import enforce_pfp_rules
 
 TOPO = NT_EVENT_FIELDS.index("topological_score")
 MU, MU_BAR, PROTON, PI_P, PI_M = PDG_CLASS[13], PDG_CLASS[-13], PDG_CLASS[2212], PDG_CLASS[211], PDG_CLASS[-211]
@@ -52,11 +53,12 @@ def _sample(model, ld, n_steps, device, seed):
     return out
 
 
-def generate(model, tf, ptf, ds, idx, ld, n_steps=64, device="cuda", seed=0, pool=True):
+def generate(model, tf, ptf, ds, idx, ld, n_steps=64, device="cuda", seed=0, pool=True, rules=True):
     """Surrogate events for ds rows idx (ld iterates over exactly those rows, in order), decoded to raw NTuple units.
     Returns slice / matched / nue / flash [n] bools, npfp [n] (class 0..9, i.e. N_PFP - 1), event [n, 16] (NaN where a
     column does not exist), vtx [n, 3] (absolute reconstructed vertex), P [n, W, 59], pmask [n, W], pick [n] (pool row or
-    -1), and the raw model outputs as S."""
+    -1), and the raw model outputs as S. rules: apply xsum.ntuple.rules to the generated PFParticle rows (the exact
+    relations between columns that every real row obeys)."""
     S = _sample(model, ld, n_steps, device, seed)
     sl = S["slice"].astype(bool); matched = S["cflags"][:, 0] > 0
     ev = tf.inverse(S["x"], S["dmask"])
@@ -76,6 +78,8 @@ def generate(model, tf, ptf, ds, idx, ld, n_steps=64, device="cuda", seed=0, poo
         pm[:, :w] = S["pmask"] & sl[:, None]
         if pm.any():
             P[pm] = ptf.inverse(S["pfp"][pm[:, :w]], np.broadcast_to(vtx[:, None, :], pm.shape + (3,))[pm])
+            if rules:
+                P[pm] = enforce_pfp_rules(P[pm])
         if pw.any():
             k = ds.pfp.shape[1]; P[pw] = np.nan; pm[pw] = False
             P[pw, :k] = ds.pfp[pick[pw]]; pm[pw, :k] = ds.pfp_mask[pick[pw]]

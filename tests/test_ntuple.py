@@ -180,3 +180,15 @@ def test_pfp_summary_closure(both):
     perm = np.random.default_rng(1).permutation(len(ev))
     M = summary_closure(S, S[perm], X, np.zeros((len(ev), 3)), np.zeros((len(ev), 3)))
     assert abs(M["truth_plus_vertex"] - 0.5) < 0.1 and M["summary_only"] < 0.65
+
+
+def test_pfp_rules(both):
+    # every real row obeys the rules, enforcing them leaves real rows alone, and noisy rows come out obeying them
+    from xsum.ntuple.rules import broken, enforce_pfp_rules
+    ds, _ = both
+    P = ds.pfp[ds.pfp_mask].astype(np.float64)
+    assert max(broken(P).values()) == 0
+    Q = enforce_pfp_rules(P, "planes")
+    assert np.array_equal(np.isfinite(P), np.isfinite(Q)) and np.allclose(P[np.isfinite(P)], Q[np.isfinite(Q)], atol=1e-4)
+    noisy = P * (1 + np.random.default_rng(0).normal(0, 0.05, P.shape))
+    assert max(broken(enforce_pfp_rules(noisy)).values()) == 0

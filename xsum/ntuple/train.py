@@ -192,7 +192,7 @@ def evaluate(path, stems, out_dir, device="cuda", n_steps=64, seed=0, split="tes
     R = real_events(ds, idx); S = G["S"]
     has = R["slice"]; sl = G["slice"]
     M = {"split": split, "n_events": int(len(idx)), "interaction": list(interaction) if interaction else None,
-         "holdout": c.get("holdout"), "seed": seed, "cosmic_pool": bool(pool), "n_pooled": int((G["pick"] >= 0).sum()),
+         "holdout": c.get("holdout"), "seed": seed, "cosmic_pool": bool(pool), "pfp_rules": True, "n_pooled": int((G["pick"] >= 0).sum()),
          "event_atoms": [[NT_EVENT_FIELDS[j], a] for j, a, _ in tf.atoms],
          "flags": {"slice": binary_metrics(has.astype(int), S["p"][:, 0])}}
     flags = np.stack([R["slice"], R["matched"], R["nue"], R["flash"]], 1)
